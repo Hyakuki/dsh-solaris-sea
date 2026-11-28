@@ -1,4 +1,4 @@
-﻿/**
+/**
  * query.js — 三个能力的实现（工具层只负责包壳）：
  *
  *   findEpisodes  按线索找片段（关键词 / 日期 / 原话片段）→ 给摘要 + 指针
@@ -120,11 +120,32 @@ function looseScore(text, term) {
   return score >= 0.6 ? score : 0;
 }
 
-function rawEpisodes(index, sessions, terms, limit, { session, day }) {
+// 「谁说的」这条轴：只认这一段里这个人开过口（voices.he / me / tool）。
+// 单聊里没有第三个人，「谁在场」没信息量；等群聊线并进来再说。
+function voiceKey(who) {
+  const s = String(who || '').trim();
+  if (!s) return '';
+  if (s === '他' || s === 'he' || s === 'user') return 'he';
+  if (s === '我' || s === 'me' || s === 'assistant') return 'me';
+  if (s === '工具' || s === 'tool') return 'tool';
+  return '';
+}
+
+// 老索引没有 voices 字段：真有 who 过滤时，没这个字段的段一律不算命中——
+// 宁可少给，也不能拿「不知道谁说的」冒充「他说的」。
+function hasVoice(ep, voice) {
+  if (!voice) return true;
+  const v = ep.voices;
+  if (!v) return false;
+  return (v[voice] ?? 0) > 0;
+}
+
+function rawEpisodes(index, sessions, terms, limit, { session, day, voice }) {
   const bySid = new Map();
   for (const ep of index) {
     if (session && ep.sid !== session) continue;
     if (day && dayKey(ep.startTs) !== day) continue;
+    if (voice && !hasVoice(ep, voice)) continue;
     const arr = bySid.get(ep.sid) ?? [];
     arr.push(ep);
     bySid.set(ep.sid, arr);
@@ -168,7 +189,8 @@ function rawEpisodes(index, sessions, terms, limit, { session, day }) {
     }));
 }
 
-export function findEpisodes({ cwd, query, day, limit = 6, session }, env) {
+export function findEpisodes({ cwd, query, day, limit = 6, session, who }, env) {
+  const voice = voiceKey(who);
   // 先保证索引是新的：全量重建实测 0.6~1 秒，第二次调用 2 毫秒（不重建）。
   // 这一步放在这里，就不用再指望「谁记得去跑 scan」。
   try { ensureFresh(env); } catch { /* 刷新失败也要能检索旧索引 */ }
@@ -213,6 +235,7 @@ export function findEpisodes({ cwd, query, day, limit = 6, session }, env) {
   const rows = index.filter((ep) => {
     if (session && ep.sid !== session) return false;
     if (day && dayKey(ep.startTs) !== day) return false;
+    if (voice && !hasVoice(ep, voice)) return false;
     if (allTerms.length === 0) return true;
     return score.has(ep.id);
   });
@@ -220,7 +243,7 @@ export function findEpisodes({ cwd, query, day, limit = 6, session }, env) {
   if (rows.length === 0) {
     // 索引里零命中，不等于线上没有——下去翻原话再说。
     if (allTerms.length === 0) return [];
-    return rawEpisodes(index, sessionsFor(cwd, env), allTerms, limit, { session, day });
+    return rawEpisodes(index, sessionsFor(cwd, env), allTerms, limit, { session, day, voice });
   }
   if (allTerms.length === 0) {
     // 只给日期（没给线索）时，要的是「这一天按时间排开的全貌」，
@@ -247,7 +270,7 @@ export function findEpisodes({ cwd, query, day, limit = 6, session }, env) {
   // 它却递了一条 10-31 的画画插件记录上来）。所以再下原话里捞一遍，
   // 捞到的算硬命中排前面，剩下的弱命中标着弱一起递，让我一眼看得出哪条靠不住。
   if (!picked.some((ep) => ep.match === 'strong')) {
-    const raw = rawEpisodes(index, sessionsFor(cwd, env), allTerms, limit, { session, day })
+    const raw = rawEpisodes(index, sessionsFor(cwd, env), allTerms, limit, { session, day, voice })
       .map((ep) => ({ ...ep, match: 'strong' }));
     const seen = new Set(raw.map((ep) => ep.id));
     return [...raw, ...picked.filter((ep) => !seen.has(ep.id))].slice(0, limit);
@@ -287,10 +310,30 @@ export function traceSentence({ cwd, query, limit = 10 }, env) {
   };
 }
 
+/** 把短的 sid 前缀补成完整 sid：唯一就自动补，多个就列出来让人挑。 */
+function resolveSid(cwd, sid, env) {
+  const raw = String(sid ?? '').trim();
+  if (!raw) return { error: '没给 sid' };
+  const list = sessionsFor(cwd, env);
+  const exact = list.find((s) => s.sid === raw);
+  if (exact) return { session: exact };
+  const key = raw.replace(/^session-/, '');
+  const byPrefix = list.filter((s) => s.sid.startsWith(raw) || s.sid.replace(/^session-/, '').startsWith(key));
+  if (byPrefix.length === 1) return { session: byPrefix[0] };
+  if (byPrefix.length > 1) {
+    return {
+      error: `「${raw}」能对上 ${byPrefix.length} 个会话，挑一个完整的 sid 再来：\n`
+        + byPrefix.map((s) => `- ${s.sid}`).join('\n'),
+    };
+  }
+  return { error: `找不到会话 ${raw}` };
+}
+
 /** 顺着指针回读原话。 */
 export function readOriginal({ cwd, sid, from, to, limit = 60 }, env) {
-  const session = sessionsFor(cwd, env).find((s) => s.sid === sid);
-  if (!session) return { ok: false, reason: `找不到会话 ${sid}`, msgs: [] };
+  const got = resolveSid(cwd, sid, env);
+  if (got.error) return { ok: false, reason: got.error, msgs: [] };
+  const session = got.session;
   const msgs = readSessionMessages(session)
     .filter((m) => m.seq >= from && m.seq <= to)
     .slice(0, limit)

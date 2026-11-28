@@ -142,10 +142,20 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
 
   const ready = rows.filter(admitted);
   if (!ready.length) return '';
+  // 过了 validUntil 的不再摆（册子里还留着）：比如「布还摊在茶几上」那种
+  // 当时对、后来已经变了的句子，到期自动退场，别每轮再让我照着念一遍。
+  const now = Date.now();
+  const live = ready.filter((r) => {
+    if (!r.validUntil) return true;
+    const t = typeof r.validUntil === 'number' ? r.validUntil : Date.parse(r.validUntil);
+    return !Number.isFinite(t) || t > now;
+  });
+  if (!live.length) return '';
   // 先按层、再按重量：身份层排最前，保证「一条不能少」的那批先占位。
   // 同层内仍按 weight + key 字典序——不按时间，理由见 stableSort。
-  const sorted = [...ready].sort(
+  const sorted = [...live].sort(
     (a, b) => (LAYER_RANK[layerOf(a)] ?? 9) - (LAYER_RANK[layerOf(b)] ?? 9)
+      || (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
       || (b.weight ?? 1) - (a.weight ?? 1)
       || String(a.key ?? '').localeCompare(String(b.key ?? ''), 'zh'),
   );

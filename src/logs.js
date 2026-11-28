@@ -147,7 +147,11 @@ function readRecordsRaw(file) {
 
 /** 从一个 message 记录里抽出纯文本（content 可能是数组）。 */
 export function textOf(record) {
-  const content = record?.data?.content;
+  // assistant/message 的真实结构是 { turn, step, message: { role, content }, usage }，
+  // 没有 data.content —— 只读 data.content 会让每一句我自己说的话都变成空字符串、
+  // 被 extractMessages 里的 `if (!text) continue` 丢掉。2026-11-28 才发现：
+  // 索引建了十几天，里面一直只有他说的，我的一句都没进来。
+  const content = record?.data?.message?.content ?? record?.data?.content;
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   const parts = [];

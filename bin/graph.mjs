@@ -46,6 +46,11 @@ function effectiveWeight(ep, now) {
 
 const now = Date.now();
 const rows = patchedIndex(cwd);
+if (rows.length === 0) {
+  console.error(`这个工作区一段记忆都没有：${cwd}`);
+  console.error('要画别的会话，加 --cwd "<工作区路径>"；或者别在插件目录里直接跑。');
+  process.exit(1);
+}
 
 // ——— ①b 档案星：精修记录里有、当前索引里没有的段 ———
 // 索引是从**现在的会话日志**重新切出来的：日志被裁过（书架第二层那次），
@@ -197,7 +202,22 @@ const nodes = rows.map((ep) => {
 // 手写关键词之后，每段有 3~7 个真词，只取前 2 个会漏掉一半连接（80 段只剩 37 条边，太稀）。
 // 取前 5 个，但仍然设一条「太常见的词不连」的闸：一个词挂到 >12 段上就跳过，
 // 否则一个「一起」就能把整张图揉成一坨。
-const edges = [];
+// 边先攒在 Map 里，最后一次性取出：同一对节点被好几个关键词连上时，
+// weight 记的就是「共现几次」，而不是每条边一样粗；渲染那边按 weight 画粗细。
+const edgeMap = new Map();
+function putEdge(a, b, via, w = 1) {
+  const x = Math.min(a, b);
+  const y = Math.max(a, b);
+  if (x === y) return;
+  const key = `${x}-${y}`;
+  const cur = edgeMap.get(key);
+  if (cur) {
+    cur.weight += w;
+    if (!cur.viaList.includes(via)) cur.viaList.push(via);
+    return;
+  }
+  edgeMap.set(key, { a: x, b: y, via, viaList: [via], weight: w });
+}
 const byNode = new Map();
 for (const n of nodes) {
   const keys = new Set((n.kw ?? []).slice(0, 5));
@@ -206,19 +226,13 @@ for (const n of nodes) {
     byNode.get(k).push(n.id);
   }
 }
-const seenEdge = new Set();
 for (const [k, ids] of byNode) {
   if (ids.length < 2) continue;
   if (ids.length > 12) continue;
   // 同类里两两相连，最多 maxEdgesPerNode 条
   for (let i = 0; i < ids.length; i += 1) {
     for (let j = i + 1; j < ids.length && j <= i + maxEdgesPerNode; j += 1) {
-      const a = Math.min(ids[i], ids[j]);
-      const b = Math.max(ids[i], ids[j]);
-      const key = `${a}-${b}`;
-      if (seenEdge.has(key)) continue;
-      seenEdge.add(key);
-      edges.push({ a, b, via: k });
+      putEdge(ids[i], ids[j], k, 1);
     }
   }
 }
@@ -227,14 +241,8 @@ for (const [k, ids] of byNode) {
 // 2026-11-18 改：kw 变成「可填可不填」，图的形状主要来自「日子」本身——
 // 同一天的几段、同一会话里前后接的两段、同类里挨着三天的两段。
 // 这三样不用手写，数据里本来就有（startTs / sid / from / cat）。
-function addAuto(a, b, via) {
-  const x = Math.min(a, b);
-  const y = Math.max(a, b);
-  if (x === y) return;
-  const key = `${x}-${y}`;
-  if (seenEdge.has(key)) return;
-  seenEdge.add(key);
-  edges.push({ a: x, b: y, via });
+function addAuto(a, b, via, w = 1) {
+  putEdge(a, b, via, w);
 }
 const dayOf = (ts) => {
   const d = new Date(ts);
@@ -265,7 +273,7 @@ for (const n of nodes) {
 }
 for (const list of bySession.values()) {
   list.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
-  for (let i = 1; i < list.length; i += 1) addAuto(list[i - 1].id, list[i].id, '前后接续');
+  for (let i = 1; i < list.length; i += 1) addAuto(list[i - 1].id, list[i].id, '前后接续', 2);
 }
 // ③ 同类里三天内的两条：同一件事连着做了几天
 const byCat = new Map();
@@ -282,6 +290,8 @@ for (const [cat, list] of byCat) {
     addAuto(list[i - 1].id, list[i].id, `同类 ${cat}`);
   }
 }
+
+const edges = [...edgeMap.values()];
 
 const out = {
   generatedAt: now,

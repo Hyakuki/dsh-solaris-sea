@@ -25,7 +25,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import process from 'node:process';
-import { patchedIndex } from '../src/refresh.js?v=6';
+import { patchedIndex, ensureFresh } from '../src/refresh.js?v=13';
+import { listSessions, readSessionMessages } from '../src/logs.js?v=12';
 
 // 无值开关（--write）不能把后面的参数吃掉——写成 `args[k] = 'true'`。
 // （backfill.mjs 第一次跑就踩过这个坑，静默变成「只报告」。）
@@ -51,6 +52,13 @@ const args = parseArgs(process.argv);
 const cmd = args._[0];
 const cwd = args.cwd || process.cwd();
 const seaRoot = process.env.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
+
+// 每次跑之前先把索引扫一遍（2026-11-25 补的）：以前 `refine list --day 今天`
+// 会报「共 0 段」，因为 CLI 不经过工具侧的 ensureFresh，读的是昨天的旧索引。
+// 全工作区扫一次大概 0.6 秒，扫不动也要能用旧索引继续。
+try {
+  ensureFresh(process.env, 0);
+} catch { /* 索引没刷成功也照样往下走 */ }
 
 function seaDirOf(cwdPath) {
   const key = String(cwdPath).replace(/[:]/g, '').replace(/[\\/]/g, '-');
@@ -98,6 +106,35 @@ function findLive(liveRows, sid, from, to) {
     || liveRows.find((ep) => ep.sid === sid && ep.from === from);
 }
 
+/**
+ * 从会话日志里按 seq 反查那一刻的时间（2026-11-22 加）。
+ *
+ * 为什么需要：`put` 原来只在「当前索引里找得到这一段」时才存 `ts`，找不到就留空。
+ * 11-21 夜里写的 9 条就是这样——ts 全空；第二天段一漂，精确键、起点键、时间兜底
+ * 三条路全断（时间兜底要 ts，而「就近挂」已经按「宁可空着也别挂错」删掉了），
+ * 那 9 条就成了再也认不回来的死记录。
+ * 索引认不出，就去原始日志里按 seq 找最后一条不晚于它的消息，用那一刻的时间顶上。
+ * 任何一步认不出都返回 null（退回老行为），不让它把 put 弄崩。
+ */
+function guessStartTs(cwd, sid, from) {
+  try {
+    const short = String(sid).slice(0, 8);
+    const sessions = listSessions(cwd) || [];
+    const session = sessions.find((s) => JSON.stringify(s).includes(short));
+    if (!session) return null;
+    const msgs = readSessionMessages(session).filter((m) => m && m.time != null);
+    if (!msgs.length) return null;
+    let best = null;
+    for (const m of msgs) {
+      if (m.seq <= from) best = m;
+      else break;
+    }
+    return (best ?? msgs[0]).time;
+  } catch {
+    return null;
+  }
+}
+
 if (cmd === 'list') {
   const rows = patchedIndex(cwd)
     .filter((ep) => !args.day || fmt(ep.startTs).startsWith(args.day))
@@ -129,7 +166,14 @@ if (cmd === 'list') {
   // 序号整体往后缩，一条会话压一次所有 from/to 全漂（11-19 才发现 181 条里 58 条挂空）。
   // 消息上的时间戳不会被改写，所以顺手把段的 startTs 一起存下来，漂了还能按时间找回来
   // （见 src/refresh.js 的 pickRefined）。找不到这一段就不存，别瞎填。
-  const live = findLive(patchedIndex(cwd), sid, from, to);
+  let live = findLive(patchedIndex(cwd), sid, from, to);
+  // 2026-11-22：认不出这一段时**不能**让 ts 空着。空 ts 的记录一旦 seq 漂了，
+  // 精确键、起点键、时间兜底三条路全断（「就近挂」已按「宁可空着也别挂错」删掉），
+  // 这条摘要从此就是死记录。索引里认不出，就去原始日志里按 seq 反查那一刻的时间。
+  if (!live || live.startTs == null) {
+    const guess = guessStartTs(cwd, sid, from);
+    if (guess != null) live = { startTs: guess };
+  }
   const row = {
     sid,
     from,
