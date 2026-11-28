@@ -2,7 +2,6 @@ node_modules/
 tmp/
 *.log
 *.bak
-DESIGN.md
 
 # 一次性产物：自检/清单的临时输出，不进仓库
 audit-out.txt
