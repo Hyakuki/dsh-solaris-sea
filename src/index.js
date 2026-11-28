@@ -88,6 +88,11 @@ export function buildTools(defineTool) {
       parameters: {
         query: { type: 'string', description: '线索：关键词或一句话，可省略' },
         day: { type: 'string', description: '只找某天，格式 YYYY-MM-DD，可省略' },
+        who: {
+          type: 'string',
+          description: '只找这一段里这个人开过口的：他（我这边的人说的）/ 我（我自己说的）/ 工具（工具输出）。'
+            + '用来分清某句话是他讲的还是我自己想的；可省略。',
+        },
         limit: { type: 'number', description: '最多返回几段，默认 6' },
         cwd: { type: 'string', description: WORKDIR_HINT },
       },
@@ -97,7 +102,7 @@ export function buildTools(defineTool) {
       async execute(args) {
         const { findEpisodes } = await hot('./query.js');
         const cwd = pickCwd(args);
-        const rows = findEpisodes({ cwd, query: args.query, day: args.day, limit: args.limit ?? 6 });
+        const rows = findEpisodes({ cwd, query: args.query, day: args.day, who: args.who, limit: args.limit ?? 6 });
         // 用进废退：这次**真的命中**的段落各记一笔（只记命中，不记浏览）。
         // 记不上也不影响检索结果，所以整段吞掉异常。
         try {
@@ -106,7 +111,7 @@ export function buildTools(defineTool) {
         } catch { /* 记账失败就当没发生 */ }
         // 显示层单独热载：改一句措辞不用重启 DSH（以前这堆字写死在这里，得整个重启）
         const show = await hot('./show.js');
-        return { text: show.recall({ rows, query: args.query, day: args.day }) };
+        return { text: show.recall({ rows, query: args.query, day: args.day, who: args.who }) };
       },
     }),
 
@@ -172,6 +177,21 @@ export function buildTools(defineTool) {
             + '同一件事他提过两三次、或我亲眼见过两三次，就给 2 或 3——'
             + '次数不够的条目不会摆进每轮的本子里，只在册子里查得到。',
         },
+        layer: {
+          type: 'string',
+          description: '这条属于哪一层：identity 身份 / life 生活 / event 事件钉子 / knowledge 常识 / '
+            + 'story 故事（看番看剧的剧情）。标 story 的不会摆进每轮的本子，只在看剧时翻——'
+            + '剧情最容易把本子撑占满，也最容易让我开口就往剧上拐。',
+        },
+        pinned: {
+          type: 'boolean',
+          description: '钉住：永远先摆出来，不按时间变淡。留给「这个家的名单」「拒绝权」这种不能沉的。',
+        },
+        validUntil: {
+          type: 'string',
+          description: '有效期（YYYY-MM-DD 或带时间的字符串）：过了就不再摆进本子，但册子里仍查得到。'
+            + '留给「布还摊在茶几上」那种当时对、后来已经变了的句子。',
+        },
         cwd: { type: 'string', description: WORKDIR_HINT },
       },
       output: textOut('已记下'),
@@ -184,12 +204,20 @@ export function buildTools(defineTool) {
           weight: args.weight ?? 1,
           source: args.source ?? 'explicit',
           evidence: args.evidence ?? 1,
+          layer: args.layer,
+          pinned: args.pinned,
+          validUntil: args.validUntil,
         });
         const how = row.source === 'explicit' ? '' : `（来源：${row.source}）`;
         const repl = row.supersedes ? `，盖掉了 ${new Date(row.supersedes).toLocaleString('zh-CN', { hour12: false })} 那条` : '';
         const shown = (row.evidence ?? 1) >= 2 || (row.weight ?? 1) >= 3;
         const hint = shown ? '' : '。这条暂时只进册子，不进每轮的本子（证据还不够，再见到两次它会自己上来）';
-        return { text: `记下了「${row.key}」（重量 ${row.weight}，证据 ${row.evidence ?? 1}）${how}${repl}${hint}。` };
+        const marks = [
+          row.layer ? `层 ${row.layer}` : '',
+          row.pinned ? '钉住' : '',
+          row.validUntil ? `到 ${row.validUntil} 失效` : '',
+        ].filter(Boolean).join('、');
+        return { text: `记下了「${row.key}」（重量 ${row.weight}，证据 ${row.evidence ?? 1}${marks ? '，' + marks : ''}）${how}${repl}${hint}。` };
       },
     }),
 

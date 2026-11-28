@@ -18,7 +18,7 @@ import os from 'node:os';
 // 表现成 `does not provide an export named 'listAllSessions'`。
 // **改 logs.js / segment.js 时把这里和后缀一起 +1。**
 import { listAllSessions, readSessionMessages } from './logs.js?v=3';
-import { segmentSession } from './segment.js?v=10';
+import { segmentSession, isNoiseKw } from './segment.js?v=11';
 
 function seaRoot(env) {
   return env?.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -52,6 +52,20 @@ function newestMtime(sessions) {
  * refined.jsonl 留在原地；只读本地那份的话，**搬走的会话手写摘要就丢了**。
  * 全局那份按 sid 走，搬到哪儿都在。
  */
+/**
+ * sid 归一化（2026-11-22 补）。
+ *
+ * 坑：`bin/refine.mjs put` 允许只给前缀（`--sid c43b52ab`），写进 refined.jsonl 的就是那 8 位；
+ * 而 index.jsonl 里的段是完整 sid（`session-c43b52ab-903c-46df-b446-d6b56dd3a765`）。
+ * 两边拼出来的键永远不相等——手写摘要写进去了，读的时候一条都认不出来。
+ * 11-21 夜里写的 9 条里有 2 条第二天还是机器头，查了半天以为是段漂移，实际是这个。
+ * 只取 `session-` 之后的前 8 位做键，两边就都是同一把钥匙。
+ */
+function sidKey(sid) {
+  const s = String(sid ?? '');
+  return (s.startsWith('session-') ? s.slice(8) : s).slice(0, 8);
+}
+
 function loadRefined(dir, env) {
   const map = new Map();
   const files = [path.join(seaRoot(env), 'refined-global.jsonl'), path.join(dir, 'refined.jsonl')];
@@ -63,12 +77,12 @@ function loadRefined(dir, env) {
       try {
         const r = JSON.parse(t);
         if (!r?.sid || r.from == null || r.to == null) continue;
-        map.set(`${r.sid}#${r.from}#${r.to}`, r);
+        map.set(`${sidKey(r.sid)}#${r.from}#${r.to}`, r);
         // 再按「起点」存一份兜底：**当天最后一段会随对话继续往后长**，
         // 它的 `to` 每轮都在变；只按 sid#from#to 认的话，手写摘要写下去当场就失效
         // （第一次跑巩固就踩到了：17:06 那段写的时候 to=12202，几分钟后变成 12321）。
         // 起点 seq 是稳的，所以 to 对不上时退回到起点匹配。
-        const loose = `${r.sid}#${r.from}#*`;
+        const loose = `${sidKey(r.sid)}#${r.from}#*`;
         const old = map.get(loose);
         if (!old || (r.at ?? 0) >= (old.at ?? 0)) map.set(loose, r);
       } catch { /* 坏行跳过 */ }
@@ -90,18 +104,48 @@ function loadRefined(dir, env) {
  */
 const TS_TOLERANCE_MS = 90 * 1000;
 
+/**
+ * 认回手写摘要的三层，按可信度从高到低：
+ *   ① 精确键（sid + from + to，或 sid + from 的宽松键）——段没动过，最准；
+ *   ② 时间锚——消息时间戳不会被压缩改写，seq 怎么漂都追得到；
+ *   ③ 区间包含——摘要的起点落在这一段里，取最近的那条。
+ *
+ * 2026-11-22 删掉了原来的第四层「同会话内 from 差 40 条以内就近挂」。
+ * 删的理由：段边界有两种漂法——**平移**（上下文压缩删掉日志里的消息，seq 整体后缩几百条）
+ * 和**重切**（一段被切细或两段合并，from/to 前后挪几十条）。40 条容差只在「重切」时能用；
+ * 一旦是「平移」，它会把整整一段别处的摘要挂到这一段头上，而且**静默无提示**——
+ * 星图上就出现一句人话，描述的却是另一天的事。那比不显示坏得多。
+ * 宁可这里返回 null（退回机器挑的那半句、显示成没写），也不要挂错人。
+ *
+ * 实测（这 179 段 / 218 条手写）：精确对上 160，只有 to 变了 9，彻底挂空 49。
+ * 挂空的那 49 条当初就没存 ts，救不回来，认了——原文用 sea_recall 照样能查到，
+ * 而且它们对应的段现在也没摘要标记，夜间巩固会重新写一遍，等于自动复活。
+ */
 function pickRefined(map, ep) {
-  const hit = map.get(`${ep.sid}#${ep.from}#${ep.to}`) || map.get(`${ep.sid}#${ep.from}#*`);
+  const key = sidKey(ep.sid);
+  const hit = map.get(`${key}#${ep.from}#${ep.to}`) || map.get(`${key}#${ep.from}#*`);
   if (hit) return hit;
-  if (ep.startTs == null) return null;
-  let best = null;
-  let bestDiff = Infinity;
-  for (const r of map.values()) {
-    if (r.sid !== ep.sid || r.ts == null) continue;
-    const diff = Math.abs(r.ts - ep.startTs);
-    if (diff < bestDiff) { bestDiff = diff; best = r; }
+
+  if (ep.startTs != null) {
+    let byTs = null;
+    let tsDiff = Infinity;
+    for (const r of map.values()) {
+      if (sidKey(r.sid) !== key || r.ts == null) continue;
+      const diff = Math.abs(r.ts - ep.startTs);
+      if (diff < tsDiff) { tsDiff = diff; byTs = r; }
+    }
+    if (byTs && tsDiff <= TS_TOLERANCE_MS) return byTs;
   }
-  return bestDiff <= TS_TOLERANCE_MS ? best : null;
+
+  let inside = null;
+  let insideDiff = Infinity;
+  for (const r of map.values()) {
+    if (sidKey(r.sid) !== key || r.from == null) continue;
+    if (r.from < ep.from || r.from > ep.to) continue;
+    const diff = r.from - ep.from;
+    if (diff < insideDiff) { insideDiff = diff; inside = r; }
+  }
+  return inside;
 }
 
 /**
@@ -129,7 +173,12 @@ export function patchedIndex(cwd, env = process.env) {
     const o = pickRefined(refined, ep);
     if (!o) continue;
     if (o.head) ep.head = o.head;
-    if (Array.isArray(o.kw) && o.kw.length) ep.kw = o.kw;
+    // 手写摘要里的 kw 是原样覆盖上来的，不过一遍过滤，我自己写进去的
+    // 「未分组」这类词就永远清不掉（2026-11-21 实测：它靠这条路径漏进了 top45）。
+    if (Array.isArray(o.kw)) {
+      const kept = o.kw.filter((k) => !isNoiseKw(k));
+      if (kept.length) ep.kw = kept;
+    }
     // 分类是我自己给的，不是算法切出来的词——星图的旋臂要用它（见 bin/graph.mjs）。
     if (o.cat) ep.cat = o.cat;
     ep.refined = true;
@@ -152,7 +201,10 @@ function rebuild(workspaceKey, sessions, env) {
       const override = pickRefined(refined, ep);
       if (override) {
         if (override.head) ep.head = override.head;
-        if (Array.isArray(override.kw) && override.kw.length) ep.kw = override.kw;
+        if (Array.isArray(override.kw)) {
+          const kept = override.kw.filter((k) => !isNoiseKw(k));
+          if (kept.length) ep.kw = kept;
+        }
         if (override.cat) ep.cat = override.cat;
         ep.refined = true;
       }
@@ -185,7 +237,9 @@ function rebuild(workspaceKey, sessions, env) {
  * @param {object} env
  * @param {number} maxAgeMs 索引最大容忍年龄
  */
-export function ensureFresh(env, maxAgeMs = 120_000) {
+// 缓存窗 120 秒 → 20 秒（2026-11-25）：以前会话聊到一半想查「刚才说的那句」，
+// 索引可能还是两分钟前的；重建只要 0.6 秒，宁可多扫几下。
+export function ensureFresh(env, maxAgeMs = 20_000) {
   const sessions = listAllSessions(env);
   const groups = new Map(); // key → sessions[]
   for (const s of sessions) {

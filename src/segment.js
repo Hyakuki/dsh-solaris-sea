@@ -21,7 +21,26 @@ const FILLER = new Set([
   '他', '她', '它', '我们', '你们', '这个', '那个', '什么', '怎么', '就是', '可以', '现在',
   '一下', '然后', '还是', '因为', '所以', '但是', '如果', '已经', '没有', '不是', '真的',
   '这样', '那样', '一样', '这里', '那里', '时候', '东西', '事情',
+  // 2026-11-21 补：实测 top40 里混进来的非内容词。
+  // 「感觉/说的/一起/回来/那边」这类词几乎每段都有，一共享就把本来不相干的记忆连成一条边，
+  // 星图上看着像有关联，实际只是都在说这两字；「未分组」是插件自己的元数据，不是这段在讲的事。
+  '感觉', '觉得', '说的', '说', '一起', '一会儿', '一会', '回来', '回去', '过去',
+  '起来', '出来', '下来', '上来', '过来', '那边', '这边', '里面', '外面', '上面',
+  '下面', '前面', '后面', '中间', '未分组', '刚才', '等下', '等等',
+  '哈哈', '哈哈哈', '嘻嘻', '嘿嘿', '唔', '诶', '欸', '啦', '嘛', '呗', '噢', '咯',
+  '一个', '一些', '一点', '有点', '很多', '好多', '几个', '这种', '那种', '这些',
+  '那些', '自己', '别人', '大家', '其实', '应该', '可能', '好像', '知道',
+  '不要', '不能', '不会', '不用', '还有', '也是', '不过', '而且', '或者', '虽然',
+  '的话', '了吧', '了吗', '是的', '对的', '好了', '行了', '看看',
+  // 2026-11-21 第二轮：停用词上线后重建，top45 里换了一批新的虚词浮上来。
+  // 规律是「人称/指代 + 动词」的两字滑窗碎片（你说 / 给你 / 是我），单独看谁都不像词，合起来也没内容。
+  '你说', '我说', '他说', '她说', '问我', '跟你', '和你', '给我', '给你',
+  '是我', '是你', '是他', '是她', '这是', '那是', '你在', '我在', '你帮', '我帮',
 ]);
+
+/** 语气词 / 结构助词：一个滑窗里出现它们，基本可以断定是跨词边界切出来的碎片
+ *  （「说的」「了的」「吗我」「我吧」）。宁枉勿纵——被误伤的「了解」本来也不是好关键词。 */
+const PARTICLE = /[的了着吗呢吧啊哦嗯呀嘛啦呗咯噢诶欸唔]/;
 
 /** 每段留几条要点给检索。3 → 8：一段 12 回合上下，3 条盖不住后半段的主题。 */
 const POINT_CAP = 8;
@@ -99,6 +118,24 @@ const NOISE = new Set([
   'dsh', 'json', 'true', 'false', 'null', 'node', 'npm', 'src', 'lib',
 ]);
 
+/**
+ * 单独判断一个词该不该当关键词。
+ *
+ * 为什么需要它：`keywordsOf` 只负责从**原文**里切词，而手写摘要
+ * （refined.jsonl）里的 kw 是不经过 `keywordsOf` 直接覆盖上来的
+ * （见 refresh.js 的两处 `ep.kw = ...`）。那边不过一遍这个函数，
+ * 我自己早先写进去的「未分组」这类词就永远清不掉。
+ */
+export function isNoiseKw(word) {
+  const w = String(word ?? '').trim();
+  if (!w) return true;
+  if (FILLER.has(w)) return true;
+  if (PARTICLE.test(w)) return true;   // 带语气助词的碎片
+  if (/^\d+$/.test(w)) return true;    // 纯数字：年份、编号、429
+  if (NOISE.has(w.toLowerCase())) return true;
+  return false;
+}
+
 export function keywordsOf(text, max = 8) {
   // 先把中英混排里的英文单词抠出来单独成词：
   // 不这么做的话，「在deepseek里」会被当成中文块切成 `de / ee / ep` 这种碎片。
@@ -110,6 +147,7 @@ export function keywordsOf(text, max = 8) {
     if (!chunk) continue;
     if (/^[A-Za-z0-9]+$/.test(chunk)) {
       const w = chunk.toLowerCase();
+      if (/^\d+$/.test(w)) continue; // 纯数字（429 这类错误码、年份）不是词
       // 去掉 URL 参数里的长串哈希 / 编号（vd_source=26f8fabf… 这种），它是噪声不是词。
       if (w.length >= 3 && w.length <= 24 && !/^[0-9a-f]{16,}$/.test(w) && !NOISE.has(w)) {
         count.set(w, (count.get(w) || 0) + 2);
@@ -123,6 +161,8 @@ export function keywordsOf(text, max = 8) {
       for (let i = 0; i + size <= chars.length; i += 1) {
         const gram = chars.slice(i, i + size).join('');
         if (FILLER.has(gram)) continue;
+        if (PARTICLE.test(gram)) continue; // 跨词切出来的碎片（说的 / 了吧 / 吗我）
+        if (/^\d+$/.test(gram)) continue;  // 纯数字：年份、编号、429 之类，检索时是噪声
         count.set(gram, (count.get(gram) || 0) + 1);
       }
     }
@@ -186,6 +226,13 @@ export function segmentSession(session, opts = {}) {
     const last = bucket[bucket.length - 1];
     const userMsgs = bucket.filter((m) => m.role === 'user');
     const allText = bucket.map((m) => m.text).join('\n');
+    // 「谁说的」轴：这一段里他几句、我几句、工具几条。
+    const voices = { he: 0, me: 0, tool: 0 };
+    for (const m of bucket) {
+      if (m.role === 'user') voices.he += 1;
+      else if (m.role === 'assistant') voices.me += 1;
+      else voices.tool += 1;
+    }
     // head：用户消息里最长的那条（信息量最大），而不是第一条
     const head = pickHead(userMsgs) || '(无用户发言)';
     // 要点是给检索用的抓手，所以不能只留开头三段：
@@ -216,6 +263,7 @@ export function segmentSession(session, opts = {}) {
       kw: keywordsOf(allText),
       weight: Number(Math.min(1, (userTurns / 12) * 0.5 + (Math.min(chars, 1600) / 1600) * 0.5).toFixed(3)),
       spoken: userMsgs.length,
+      voices,
     });
     bucket = [];
     chars = 0;
@@ -250,6 +298,10 @@ function mergeTiny(episodes, minTurns = 2, minChars = 80) {
       prev.turns += ep.turns;
       prev.chars += ep.chars;
       prev.spoken += ep.spoken;
+      if (!prev.voices) prev.voices = { he: 0, me: 0, tool: 0 };
+      prev.voices.he += ep.voices?.he ?? 0;
+      prev.voices.me += ep.voices?.me ?? 0;
+      prev.voices.tool += ep.voices?.tool ?? 0;
       prev.weight = Number(Math.min(1, (prev.turns / 12) * 0.5 + (Math.min(prev.chars, 1600) / 1600) * 0.5).toFixed(3));
       for (const p of ep.points) if (!prev.points.includes(p) && prev.points.length < POINT_CAP) prev.points.push(p);
       for (const k of ep.kw) if (!prev.kw.includes(k) && prev.kw.length < 8) prev.kw.push(k);

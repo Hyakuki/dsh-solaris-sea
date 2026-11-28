@@ -25,11 +25,18 @@ for (let i = 0; i < argv.length; i += 1) {
 const dayFlag = rest.indexOf('--day');
 let day;
 if (dayFlag >= 0) { day = rest[dayFlag + 1]; rest.splice(dayFlag, 2); }
+const whoFlag = rest.indexOf('--who');
+let who;
+if (whoFlag >= 0) { who = rest[whoFlag + 1]; rest.splice(whoFlag, 2); }
 
 function printEpisodes(rows) {
   if (rows.length === 0) { console.log('（没找到）'); return; }
   for (const ep of rows) {
-    console.log(`#${ep.id}  ${ep.when}  w=${ep.weight}  [${ep.sid.slice(0, 18)} · seq ${ep.from}-${ep.to}]${ep.match === 'weak' ? '  〔弱匹配〕' : ''}${ep.rawHit ? `  〔原话命中：${ep.matched}〕` : ''}`);
+    const v = ep.voices;
+    const voices = v
+      ? `  说话：${[v.he ? `他 ${v.he}` : '', v.me ? `我 ${v.me}` : '', v.tool ? `工具 ${v.tool}` : ''].filter(Boolean).join(' / ')}`
+      : '';
+    console.log(`#${ep.id}  ${ep.when}  w=${ep.weight}${voices}  [${ep.sid.slice(0, 18)} · seq ${ep.from}-${ep.to}]${ep.match === 'weak' ? '  〔弱匹配〕' : ''}${ep.rawHit ? `  〔原话命中：${ep.matched}〕` : ''}`);
     console.log(`    ${ep.head}`);
     if (ep.points?.length) console.log(`    要点：${ep.points.join(' / ')}`);
     for (const line of ep.rawLines ?? []) console.log(`    原话：${line}`);
@@ -38,7 +45,7 @@ function printEpisodes(rows) {
 }
 
 if (cmd === 'find') {
-  printEpisodes(findEpisodes({ cwd, query: rest[0], day, limit: 8 }));
+  printEpisodes(findEpisodes({ cwd, query: rest[0], day, who, limit: 8 }));
 } else if (cmd === 'trace') {
   const r = traceSentence({ cwd, query: rest.join(' ') });
   console.log(r.note);

@@ -54,6 +54,19 @@
 - `layer.mjs` 给手动记忆打层（默认只报告，`--write` 才落盘）· `adjust.mjs` · `tidy.mjs` 去重
 - `backfill.mjs` 给老摘要补时间锚 · `check.mjs` 找可疑摘要 · `audit.mjs` 摘要与原话并排自查
 - `graph.mjs` 生成星图（`graph.html` + `graph.json`）· `ask.mjs find|trace|read|manual` 命令行检索
+- `backup.mjs` 打一份快照 · `restore-check.mjs` 拿快照真读一遍做恢复演练
+- `remap-refined.mjs` 切段算法改过之后，把旧手写摘要按区间重叠迁到新段上（默认只报告，`--write` 才落盘）
+
+检索时加 `--who 他|我|工具`，只找这一段里这个人开过口的。
+
+## 备份
+
+```
+node bin/backup.mjs            # 产 ~/.dsh/solaris-sea/_backup/solaris-sea-<时间>.tgz，默认留 15 份
+node bin/restore-check.mjs     # 解到临时目录、把数据根指过去、真读一遍
+```
+
+恢复演练不是「解压成功就算过」：它逐文件比 sha256，再用 `DSH_SOLARIS_SEA` 把数据根指向解出来的目录，比对段数、手写摘要、特意记的条数——读得出来才算备份。
 
 ## 装
 
@@ -64,6 +77,17 @@
 ## 数据
 
 记忆存在本机 `~/.dsh/solaris-sea/`，**不在这个仓库里**。
+
+## 更新记录
+
+### 0.3.0（2026-11-28）
+
+- **修**：只读 `data.content` 取消息正文，而助手消息的正文在 `data.message.content` 里——于是「我说的」全被当成空串丢掉，索引里只剩他说的。修好后同一份日志切出的段数从 213 变 486。
+- **新**：每段带 `voices`（他 / 我 / 工具 各说了几句），`sea_recall` 与 `ask.mjs find` 支持 `--who` 限定谁开过口。
+- **新**：`backup.mjs` + `restore-check.mjs`。
+- **新**：`remap-refined.mjs`——切段变了之后把旧手写摘要按区间重叠迁回来，不用重写一遍。
+- **改**：星图的边带 `weight`（同一对节点被几个来源连上就多重），页面按权重画粗细与浓淡；同一会话前后相接的边权重给 2。
+- **改**：`graph.mjs` 在工作区一段记忆都没有时直接报错退出，不再静默画一张空图。
 
 ## 许可
 

@@ -126,7 +126,8 @@ export const SOURCES = ['explicit', 'observed', 'inferred', 'confirmed', 'correc
  */
 export function rememberKey(
   cwd,
-  { key, text, weight = 1, at = Date.now(), source = 'explicit', supersedes, evidence = 1 },
+  { key, text, weight = 1, at = Date.now(), source = 'explicit', supersedes, evidence = 1,
+    layer, pinned, validUntil },
   env,
 ) {
   const file = p(seaDir(cwd, env), 'manual.jsonl');
@@ -138,6 +139,14 @@ export function rememberKey(
     if (prior.length) prevAt = prior[prior.length - 1].at;
   }
   const row = { key, text, weight, at, source: src, evidence };
+  // 回响那三样（2026-11-25 从 dsh-memory-huixiang 借过来的）：
+  //   layer      这条属于哪一层（identity/life/event/knowledge/story）；
+  //              story 不进每轮的本子，看番时才翻——剧情最容易把本子撑占满
+  //   pinned     钉住：永远先摆出来，不按时间变淡
+  //   validUntil 有效期（YYYY-MM-DD 或时间戳）：过了就不再摆，但册子里仍查得到
+  if (layer) row.layer = layer;
+  if (pinned) row.pinned = true;
+  if (validUntil) row.validUntil = validUntil;
   if (prevAt !== undefined) row.supersedes = prevAt;
   appendJsonl(file, row);
   return row;

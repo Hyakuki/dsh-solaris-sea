@@ -114,6 +114,21 @@
   #panel .rel button .t{color:#6a7f9f;font-size:10.5px;margin-right:7px}
   #panel .rel button .v{color:#7f95b8;font-size:10.5px;margin-left:6px}
 
+  /* 搜索框（2026-11-22 加）：只搜摘要、分类、关键词，搜不到原话——
+     原话没写进这个文件，只留了指针。命中的亮着，其余暗下去，跟时间窗一个道理。 */
+  /* 2026-11-22：父级 #hud 是 pointer-events:none / user-select:none，
+     搜索框不自己开这两样就点不进去、也没有输入光标（月报的「能看见不能打字」）。
+     #tf 当年也是这么单独开的，同一个坑。 */
+  #hud .search{display:flex;align-items:center;gap:8px;margin-top:9px;pointer-events:auto;user-select:auto}
+  #hud .search input{
+    flex:1;min-width:0;font:inherit;font-size:12px;padding:6px 9px;border-radius:7px;
+    background:rgba(120,170,255,.07);border:1px solid rgba(140,180,255,.15);color:#dbe9ff;
+    outline:none;transition:border-color .12s,background .12s;
+  }
+  #hud .search input::placeholder{color:#5b6f8e}
+  #hud .search input:focus{border-color:rgba(150,195,255,.40);background:rgba(120,170,255,.12)}
+  #hud .search .n{font-size:10.5px;color:#7d92b3;white-space:nowrap}
+
   #tip{
     position:fixed;padding:5px 9px;border-radius:6px;font-size:11.5px;
     background:rgba(8,14,28,.9);border:1px solid rgba(140,180,255,.18);color:#dbe9ff;
@@ -137,6 +152,10 @@
     <input id="tfA" type="range" aria-label="从" />
     <input id="tfB" type="range" aria-label="到" />
     <span class="all" id="tfAll">全部时间</span>
+  </div>
+  <div class="search">
+    <input id="sq" type="search" placeholder="搜记得的事…" autocomplete="off" />
+    <span class="n" id="sqN"></span>
   </div>
 </div>
 
@@ -360,6 +379,8 @@ for (let i = 0; i < CLOUD_COUNT; i += 1) {
    ③ 投影：先绕 Y 转，再俯仰；越远越小（一点点透视就够）
    ============================================================ */
 let S = 1, CX = 0, CY = 0;
+// 中心黑洞下面第二行显示的名字。第一行是「自我核心」这个说法，第二行是名字本身。
+const CORE_NAME = '鲸鲸';
 const cosYaw = () => Math.cos(view.yaw), sinYaw = () => Math.sin(view.yaw);
 const cosPitch = () => Math.cos(view.pitch), sinPitch = () => Math.sin(view.pitch);
 
@@ -505,7 +526,7 @@ function drawCore() {
   ctx.textBaseline = 'top';
   ctx.fillText('自我核心', CX, labelY);
   ctx.fillStyle = 'rgba(140,175,235,.30)';
-  ctx.fillText('自我核心', CX, labelY + 15);
+  ctx.fillText(CORE_NAME, CX, labelY + 15);
 }
 
 const pts = new Map();   // id -> {x,y,f,z}  本帧屏幕坐标
@@ -514,13 +535,15 @@ function drawEdges() {
   const sel = selected != null ? nodeById.get(selected) : null;
   // 平时一根线都不画：海面干净，只剩星；点开一颗才把它和谁相连摊出来
   if (!sel) return;
-  ctx.lineWidth = 0.9;
   for (const e of DATA.edges) {
     if (e.a !== sel.id && e.b !== sel.id) continue;
     const a = pts.get(e.a), b = pts.get(e.b);
     if (!a || !b) continue;
     const col = ARM_COLORS[colorIdxOf(nodeById.get(e.a).arm)];
-    ctx.strokeStyle = rgba(col, 0.42);
+    // 边的粗细与浓淡都跟着共现次数走：一次带过的细如丝，反复出现的才压得住
+    const w = e.weight ?? 1;
+    ctx.lineWidth = Math.min(2.6, 0.6 + (w - 1) * 0.28);
+    ctx.strokeStyle = rgba(col, Math.min(0.86, 0.32 + (w - 1) * 0.075));
     ctx.beginPath();
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
@@ -543,10 +566,18 @@ function drawNodes() {
     const ci = colorIdxOf(n.arm);
     // 时间窗内的星才亮；窗外的不是删掉，是暗成一颗底子（still there，只是今晚不看它）
     const inWin = inWindow(n.startTs) ? 1 : 0.06;
-    const dim = (focusArm != null && ci !== focusArm ? 0.16 : 1) * inWin;
-    const bright = n.bright * dim * (0.55 + 0.45 * p.f) * (LAYER_TONE[n.tier] ?? 1);
+    // 搜索高亮（2026-11-22）：一开始只做了「没命中的变暗」，月说看不出亮着的——
+    // 因为画星时 globalAlpha 有下限 0.06，普通星本来就暗，乘 0.14 再被抬回 0.06，
+    // 肉眼几乎没差。所以命中的星要主动加亮、放大，而不是「保持原样」当高亮。
+    const isHit = searchHit ? searchHit.has(n.id) : false;
+    const miss = searchHit ? (isHit ? 1 : 0.05) : 1;
+    const dim = (focusArm != null && ci !== focusArm ? 0.16 : 1) * inWin * miss;
+    // 亮度定在这儿不许再加（2026-11-22 调了两轮）：1.9 倍亮度 + 1.45 倍大小，
+    // 月说「还是刚才那样就好」。再往上叠白光核就大得扎眼——那是过头，不是更亮。
+    const glow = isHit ? 1.9 : 1;
+    const bright = n.bright * dim * (0.55 + 0.45 * p.f) * (LAYER_TONE[n.tier] ?? 1) * glow;
     const zk = clamp(0.78 + 0.22 * view.zoom, 0.8, 1.7);
-    const size = (11 + 21 * n.size) * p.f * zk;
+    const size = (11 + 21 * n.size) * p.f * zk * (isHit ? 1.45 : 1);
 
     ctx.globalCompositeOperation = 'lighter';
     // 外圈大光晕：暗底上星星是「亮着」的，不是贴了个点
@@ -842,6 +873,42 @@ document.getElementById('close').onclick = closePanel;
 })();
 
 /* 开场：慢慢自转到正视角 */
+/* ============================================================
+   ⑧ 搜索（2026-11-22 加）
+   —— 只搜三样：我写的一句话摘要、分类、关键词。
+      原话不在这个文件里（只留指针），所以搜不到原句，这点得先说清。
+      命中的星亮着，其余暗下去但不消失——跟时间窗一个道理：
+      暗着的是「这次不相关」，不是「没有这回事」。
+   ============================================================ */
+let searchHit = null;   // null = 没在搜
+
+(function buildSearch(){
+  const input = document.getElementById('sq');
+  const out = document.getElementById('sqN');
+  if (!input || !out) return;
+
+  function run(){
+    const q = input.value.trim().toLowerCase();
+    if (!q){ searchHit = null; out.textContent = ''; out.style.color = '#7d92b3'; return; }
+    const terms = q.split(/\s+/).filter(Boolean);
+    const hit = new Set();
+    for (const n of DATA.nodes){
+      const hay = ((n.head || '') + ' ' + (n.kw || []).join(' ') + ' ' + (n.arm || '')).toLowerCase();
+      if (terms.every((t) => hay.includes(t))) hit.add(n.id);
+    }
+    searchHit = hit;
+    out.textContent = hit.size ? '命中 ' + hit.size : '没有';
+    out.style.color = hit.size ? '#9fc7ff' : '#7d92b3';
+  }
+
+  input.addEventListener('input', run);
+  // 空格是全图的暂停键，在输入框里不能让它生效；Esc 清空
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape'){ input.value = ''; run(); input.blur(); }
+  });
+})();
+
 view.yaw = -0.35;
 resize();
 requestAnimationFrame((now) => { t0 = now; frame(now); });
