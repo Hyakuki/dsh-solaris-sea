@@ -214,21 +214,27 @@ export function segmentSession(session, opts = {}) {
   const maxTurns = opts.maxTurns ?? 12;
   const maxChars = opts.maxChars ?? 1600;
   const gapMs = opts.gapMs ?? 2 * 60 * 60 * 1000;
+  // 单条消息本身超过这个长度（工具输出、注入、压缩摘要），就不和对话混在一起
+  const bulkChars = opts.bulkChars ?? 20000;
 
   const episodes = [];
   let bucket = [];
   let chars = 0;
   let userTurns = 0;
 
-  const flush = () => {
-    if (bucket.length === 0) return;
-    const first = bucket[0];
-    const last = bucket[bucket.length - 1];
-    const userMsgs = bucket.filter((m) => m.role === 'user');
-    const allText = bucket.map((m) => m.text).join('\n');
+  // 把一串消息落成一段。单独抽出来是为了让 flush 能按字符数把它们切开。
+  const emit = (msgs) => {
+    if (msgs.length === 0) return;
+    const first = msgs[0];
+    const last = msgs[msgs.length - 1];
+    const userMsgs = msgs.filter((m) => m.role === 'user');
+    const turns = userMsgs.length;
+    let ch = 0;
+    for (const m of msgs) ch += clean(m.text).length;
+    const allText = msgs.map((m) => m.text).join('\n');
     // 「谁说的」轴：这一段里他几句、我几句、工具几条。
     const voices = { he: 0, me: 0, tool: 0 };
-    for (const m of bucket) {
+    for (const m of msgs) {
       if (m.role === 'user') voices.he += 1;
       else if (m.role === 'assistant') voices.me += 1;
       else voices.tool += 1;
@@ -256,25 +262,71 @@ export function segmentSession(session, opts = {}) {
       to: last.seq,
       startTs: first.time,
       endTs: last.time,
-      turns: userTurns,
-      chars,
+      turns,
+      chars: ch,
       head,
       points,
       kw: keywordsOf(allText),
-      weight: Number(Math.min(1, (userTurns / 12) * 0.5 + (Math.min(chars, 1600) / 1600) * 0.5).toFixed(3)),
+      weight: Number(Math.min(1, (turns / 12) * 0.5 + (Math.min(ch, 1600) / 1600) * 0.5).toFixed(3)),
       spoken: userMsgs.length,
       voices,
     });
+  };
+
+  const flush = () => {
+    if (bucket.length === 0) return;
+    // 一个桶里如果叠了几条中等长度的长消息，整桶会远超 2 万字符。
+    // 这种段检索时取不出来，等于「索引里有、实际拿不到」，所以在这里按字符硬切。
+    let chunk = [];
+    let chunkChars = 0;
+    for (const m of bucket) {
+      const l = clean(m.text).length;
+      if (chunk.length > 0 && chunkChars + l > bulkChars) {
+        emit(chunk);
+        chunk = [];
+        chunkChars = 0;
+      }
+      chunk.push(m);
+      chunkChars += l;
+    }
+    emit(chunk);
     bucket = [];
     chars = 0;
     userTurns = 0;
   };
 
   for (const msg of session.msgs) {
+    // 单条就超长的（工具输出、注入、压缩摘要）单独成段：
+    // 它不是对话，混进段落会把一整段对话撑成几十万字符的巨段，检索时根本取不出来。
+    const len = clean(msg.text).length;
+    if (len >= bulkChars) {
+      flush();
+      episodes.push({
+        sid: session.sid,
+        from: msg.seq,
+        to: msg.seq,
+        startTs: msg.time,
+        endTs: msg.time,
+        turns: msg.role === 'user' ? 1 : 0,
+        chars: len,
+        head: `(大块内容 ${Math.round(len / 1000)}k：${clip(clean(msg.text), 40)})`,
+        points: [],
+        kw: [],
+        weight: 0.1,
+        spoken: msg.role === 'user' ? 1 : 0,
+        voices: {
+          he: msg.role === 'user' ? 1 : 0,
+          me: msg.role === 'assistant' ? 1 : 0,
+          tool: msg.role === 'user' || msg.role === 'assistant' ? 0 : 1,
+        },
+        bulk: true,
+      });
+      continue;
+    }
     const prev = bucket[bucket.length - 1];
     if (prev && msg.time && prev.time && msg.time - prev.time > gapMs) flush();
     bucket.push(msg);
-    chars += clean(msg.text).length;
+    chars += len;
     if (msg.role === 'user') userTurns += 1;
     if (userTurns >= maxTurns || chars >= maxChars) flush();
   }
@@ -287,12 +339,15 @@ export function segmentSession(session, opts = {}) {
  * 实测那种 `#11 seq 5781-5781 | 嗯嗯 | w=0.04` 的片段检索时纯占位，
  * 但也会被抓出来当"想起了什么"——不如并掉。
  */
-function mergeTiny(episodes, minTurns = 2, minChars = 80) {
+function mergeTiny(episodes, minTurns = 2, minChars = 80, bulkChars = 20000) {
   const out = [];
   for (const ep of episodes) {
-    const tiny = ep.turns < minTurns || ep.chars < minChars;
+    const tiny = !ep.bulk && (ep.turns < minTurns || ep.chars < minChars);
     const prev = out[out.length - 1];
-    if (tiny && prev && prev.sid === ep.sid) {
+    // 并之前要看总量：一段一段并进去，能把几十个小段并成几十万字符的巨段，
+    // 那种段检索时取不出来，等于白存。到上限就不并了。
+    const room = prev && !prev.bulk && prev.chars + ep.chars <= bulkChars;
+    if (tiny && prev && prev.sid === ep.sid && room) {
       prev.to = ep.to;
       prev.endTs = ep.endTs;
       prev.turns += ep.turns;
