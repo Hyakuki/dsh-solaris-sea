@@ -55,9 +55,42 @@ export function appendJsonl(file, obj) {
   fs.appendFileSync(file, `${JSON.stringify(obj)}\n`, 'utf8');
 }
 
+/**
+ * 原子写：先写同目录的 `.tmp`，再 rename 盖过去。
+ *
+ * 为什么非这样不可：`writeFileSync` 中途被杀（断电、崩溃、我手抖 Ctrl+C）会留
+ * 一个半截文件，而 index.jsonl 是**整个索引**——半截就是几十天的记忆一起废掉。
+ * rename 在同一个卷上是原子的：要么旧文件整份还在，要么新文件整份到位。
+ */
+export function writeFileAtomic(file, body) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, body, 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * 覆写前留一份当天的备份（同一天只留一份，`index.jsonl.bak-20261129`）。
+ *
+ * 跟 `writeFileAtomic` 是两道不同的保险：原子写防「写了一半」，
+ * 备份防「写完了但是写错了」——切段算法改坏过一次（2026-11-29），
+ * 那次是靠手写摘要迁回救的，不是靠备份。以后靠备份。
+ */
+export function backupBeforeOverwrite(file) {
+  if (!fs.existsSync(file)) return null;
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  const bak = `${file}.bak-${stamp}`;
+  try {
+    fs.copyFileSync(file, bak);
+    return bak;
+  } catch {
+    return null; // 备份失败不该挡住主流程，但 doctor 会看一眼有没有今天的备份
+  }
+}
+
 export function writeJsonl(file, rows) {
   const body = rows.map((r) => JSON.stringify(r)).join('\n');
-  fs.writeFileSync(file, body ? `${body}\n` : '', 'utf8');
+  writeFileAtomic(file, body ? `${body}\n` : '');
 }
 
 /** 读全部片段（可按工作区聚合时循环调用）。 */
@@ -76,10 +109,18 @@ export function loadTopicsAt(key, env = process.env) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return {}; }
 }
 
-/** 用新的片段替换整份索引（重建）。 */
+/**
+ * 用新的片段替换整份索引（重建）。
+ *
+ * 两道保险都在这里：**先备份**（同一天一份，写错了能退回去），再**原子写**
+ * （写一半被杀也不会留半截索引）。返回备份路径，让 scan 把它打出来——
+ * 备份不告诉人等于没有备份。
+ */
 export function saveIndex(cwd, episodes, env) {
   const dir = seaDir(cwd, env);
-  writeJsonl(p(dir, 'index.jsonl'), episodes);
+  const indexFile = p(dir, 'index.jsonl');
+  const backup = backupBeforeOverwrite(indexFile);
+  writeJsonl(indexFile, episodes);
   // 主题表：关键词 → 片段 id 列表
   const topics = {};
   episodes.forEach((ep) => {
@@ -87,8 +128,8 @@ export function saveIndex(cwd, episodes, env) {
       (topics[k] ||= []).push(ep.id);
     }
   });
-  fs.writeFileSync(p(dir, 'topics.json'), JSON.stringify(topics, null, 0), 'utf8');
-  return episodes.length;
+  writeFileAtomic(p(dir, 'topics.json'), JSON.stringify(topics, null, 0));
+  return { episodes: episodes.length, backup };
 }
 
 export function loadTopics(cwd, env) {
@@ -104,7 +145,7 @@ export function loadState(cwd, env) {
 }
 
 export function saveState(cwd, state, env) {
-  fs.writeFileSync(p(seaDir(cwd, env), 'state.json'), JSON.stringify(state, null, 2), 'utf8');
+  writeFileAtomic(p(seaDir(cwd, env), 'state.json'), JSON.stringify(state, null, 2));
 }
 
 /**
