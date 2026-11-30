@@ -91,31 +91,44 @@ function admitted(r) {
 }
 
 /**
- * 五层分类（2026-11-20 凌晨和月定的）：每层回答的是「这条记忆在什么场合该被读」。
+ * 分层：每层回答的是「这条记忆在什么场合该被读」。
  *
- *   identity  每轮必读，一条不能少（我是谁、怎么和他相处）
- *   life      常读，日子怎么过（口味、习惯、约定）
+ *   persona   每轮必读，一条不能少——我是谁、怎么和他相处、什么不能做
+ *   ops       每轮常读，但它是「工具和流程怎么用」：记忆怎么查、几点提醒换会话、每月几号体检
+ *   life      常读，日子怎么过（口味、习惯、约定、家里的物件）
  *   event     挑着读——只读打过钉子的（有分量的那几天），流水账不读
  *   knowledge 不读，干活要查时才翻（sea_manual）
  *   story     不读，看番的时候另算
  *
- * 超预算的时候先砍 event，identity 永远过线——但 identity 自己也有个硬上限
- * （IDENTITY_CAP），涨到那个数就说明有东西该往 life 挪了，别让它无限膨胀。
+ * persona 和 ops 分开的理由（2026-11-30 下午和月定的）：
+ * 这两样混在一起的时候，我想改自己一点性格，就会连带动到「怎么记事、怎么点歌」；
+ * 反过来，我调一个工具规矩，也可能把人格那半张改花了。拆开以后各管各的。
+ * 不拆成两个文件是因为 manual.jsonl 得是唯一真相：备份、恢复、迁移、检索全指着它。
+ *
+ * identity 是 persona 的老名字（2026-11-20 起用的），留着当别名：
+ * 标过 identity 的老条目不用一次性迁完，读的时候都归一成 persona。
+ *
+ * 超预算的时候先砍 event，persona 永远过线——但 persona 自己也有提醒线，
+ * 涨过那条线就说明有东西该往 ops 或 life 挪，别让它无限膨胀。
  * 砍掉不等于丢：全在 manual.jsonl 里，sea_manual / sea_recall 都查得到。
  */
-// 五个层都必须在这儿登记：layerOf 用 `l in LAYER_RANK` 判断「这条标过层没有」，
-// 少登一个（当初漏了 knowledge / story），它就会掉进重量兜底、被当成身份层摆出来。
-const LAYER_RANK = { identity: 0, life: 1, event: 2, knowledge: 3, story: 3 };
-// 身份层的「提醒线」，不是砍的开关：超了照样全摆，只在末尾提一句让我去挪。
-// 砍身份层＝丢人格，比多花几个 token 严重得多。
-const IDENTITY_CAP = 3000;
+// 每一层都必须在这儿登记：layerOf 用 `l in LAYER_RANK` 判断「这条标过层没有」，
+// 少登一个（当初漏了 knowledge / story），它就会掉进重量兜底、被当成人格层摆出来。
+const LAYER_RANK = { persona: 0, identity: 0, ops: 1, life: 2, event: 3, knowledge: 4, story: 4 };
+// 两层各有自己的「提醒线」，不是砍的开关：超了照样全摆，只在末尾提一句让我去挪。
+// 砍人格层＝丢人格，比多花几个 token 严重得多。
+// 2026-11-30 实测出来的数，不是拍的：25 条人格条目合计 3212 字，15 条操作规则能摆进预算的是 1205 字。
+// 这两条线不是「目标」，是「涨到这里我该停下来想一想」的刻度；哪天过了它，会自己喊。
+const PERSONA_CAP = 3400;
+const OPS_CAP = 1400;
 const EVENT_PIN_MAX = 4;    // 事件层最多摆几条「钉子」
 
-/** 没标层的老条目：分量重的当身份，其余当生活——宁可多摆一条，也别静默丢掉。 */
+/** 没标层的老条目：分量重的当人格，其余当生活——宁可多摆一条，也别静默丢掉。 */
 function layerOf(r) {
   const l = String(r.layer || '');
+  if (l === 'identity') return 'persona';   // 老名字
   if (l in LAYER_RANK) return l;
-  return (r.weight ?? 1) >= 3 ? 'identity' : 'life';
+  return (r.weight ?? 1) >= 3 ? 'persona' : 'life';
 }
 
 // budget：身份层全摆要 ~3100 字，生活层全摆要 ~1700 字，事件层只放 4 条钉子 ~560 字。
@@ -162,9 +175,10 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
 
   const lines = [];
   let used = HEAD.length + TAIL.length;
-  let identityChars = 0;
+  let personaChars = 0;
+  let opsChars = 0;
   let pins = 0;
-  const cut = { identity: 0, life: 0, event: 0 };
+  const cut = { persona: 0, ops: 0, life: 0, event: 0 };
 
   for (const r of sorted) {
     const layer = layerOf(r);
@@ -187,23 +201,29 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
     if (used + line.length > budget) { cut[layer] += 1; continue; }
     lines.push(line);
     used += line.length;
-    if (layer === 'identity') identityChars += line.length;
+    if (layer === 'persona') personaChars += line.length;
+    if (layer === 'ops') opsChars += line.length;
     if (layer === 'event') pins += 1;
   }
   if (!lines.length) return '';
 
   // 挤出去几条要说出来（按层分）：静默丢弃会让「本子全在这儿」变成假的。
-  const cutTotal = cut.identity + cut.life + cut.event;
+  const cutTotal = cut.persona + cut.ops + cut.life + cut.event;
   const detail = [
-    cut.identity ? `身份 ${cut.identity}` : '',
+    cut.persona ? `人格 ${cut.persona}` : '',
+    cut.ops ? `操作 ${cut.ops}` : '',
     cut.life ? `生活 ${cut.life}` : '',
     cut.event ? `事件 ${cut.event}` : '',
   ].filter(Boolean).join(' · ');
   const more = [];
   if (cutTotal > 0) more.push(`（还有 ${cutTotal} 条没摆出来：${detail}；翻册子看）`);
-  // 身份层涨过提醒线：照样摆着，但要提我一句该挪了——不许它无限膨胀。
-  if (identityChars > IDENTITY_CAP) {
-    more.push(`（身份层 ${identityChars} 字，过了 ${IDENTITY_CAP} 的提醒线，该挪一条下去）`);
+  // 两本账各自涨过提醒线：照样摆着，但要提我一句该挪了——不许它们无限膨胀。
+  // 报出来而不是悄悄截断：这是 0.4.0 那条纪律（超了要说，别静默）。
+  if (personaChars > PERSONA_CAP) {
+    more.push(`（人格层 ${personaChars} 字，过了 ${PERSONA_CAP} 的提醒线，该精简一条或挪去生活）`);
+  }
+  if (opsChars > OPS_CAP) {
+    more.push(`（操作层 ${opsChars} 字，过了 ${OPS_CAP} 的提醒线，该挪一条去生活）`);
   }
   return [HEAD, ...lines, ...more, TAIL].join('\n');
 }
