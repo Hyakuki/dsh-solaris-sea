@@ -291,6 +291,54 @@ export function buildTools(defineTool) {
         };
       },
     }),
+
+    defineTool({
+      name: 'sea_vol',
+      description: '索拉里斯之海·书架上的卷。列所有卷的目录、抽一卷出来看、或找某样东西在哪一卷。'
+        + '卷是手写的抽屉（菜谱 / 手工 / 鸣潮 / 插件 / 家里的事），不占每轮预算。',
+      parameters: {
+        action: { type: 'string', description: 'list 列所有卷的目录（默认）/ show 抽一卷全文 / find 找某样东西在哪卷' },
+        vol: { type: 'string', description: '卷名（show 时填，如 菜谱、手工、鸣潮、插件、家里的事）' },
+        query: { type: 'string', description: '找什么（find 时填）' },
+        cwd: { type: 'string', description: WORKDIR_HINT },
+      },
+      output: textOut('卷上的内容'),
+      timeoutMs: 10_000,
+      isConcurrencySafe() { return true; },
+      async execute(args) {
+        const v = await hot('./vol.js');
+        const dir = v.resolveVolDir({ cwd: pickCwd(args) });
+        const vols = dir ? v.listVols(dir) : [];
+        if (vols.length === 0) return { text: `（还没有卷：${dir ?? '找不到带记忆的工作区'}）` };
+
+        const action = String(args.action ?? 'list');
+        if (action === 'show') {
+          const hit = v.showVol(dir, args.vol);
+          if (!hit) {
+            return { text: `没有这一卷：${args.vol ?? '（没填卷名）'}　现有：${vols.map((x) => x.title).join(' / ')}` };
+          }
+          return { text: hit.text.trim() || '（这卷是空的）' };
+        }
+        if (action === 'find') {
+          const rows = v.findInVols(dir, args.query);
+          if (rows.length === 0) return { text: `卷里没有「${args.query ?? ''}」——那就在原话里找：用 sea_recall。` };
+          const body = rows.map((r) => {
+            const head = `【${r.vol}】${r.name}${r.hitName ? '' : '（要点里提到）'}`;
+            const pts = r.points.slice(0, 3).map((p) => `    - ${p}`).join('\n');
+            return pts ? `${head}\n${pts}` : head;
+          }).join('\n');
+          return { text: `${body}\n—— ${rows.length} 条` };
+        }
+        return {
+          text: vols.map((x) => {
+            const names = x.names.slice(0, 12).join('、') + (x.names.length > 12 ? ` …等 ${x.names.length} 条` : '');
+            const about = x.about ? `\n  收的是：${x.about}` : '';
+            const why = x.why ? `\n  翻它是为了：${x.why}` : '';
+            return `【${x.title}】${x.count} 条\n  ${names}${about}${why}`;
+          }).join('\n\n'),
+        };
+      },
+    }),
   ];
 }
 
