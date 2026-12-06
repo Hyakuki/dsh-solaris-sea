@@ -71,9 +71,27 @@ function readRows(file) {
  * 代价是「最新的」不再排前面——但这里是长期条目，稳定比新鲜重要。
  * 要「最近记了什么」翻册子（sea_manual 本身就是按时间倒序）。
  */
+/**
+ * 有效重量：他亲口说的（含他纠正过的）×1.8。
+ *
+ * 为什么加这个（2026-12-06 定的）：原来 3 核心 / 2 重要 / 1 平常只看我给的重量，
+ * 于是「我推出来的一条」和「他原话一条」可以同价，甚至推断的排在前面。
+ * 可是这两样不该同价——他说的有出处，我推的只有我自己。
+ *
+ * 只影响排序和「先摆谁」，不改存储里的 weight：那是我当时给的分量，
+ * 别拿它算账，也别因为它被乘过就以为一条记忆变重了。
+ */
+const SOURCE_BOOST = 1.8;
+
+function effWeight(r) {
+  const src = String(r.source || 'explicit');   // 没标 source 的老条目按他说的算
+  const boost = (src === 'explicit' || src === 'corrected') ? SOURCE_BOOST : 1;
+  return (r.weight ?? 1) * boost;
+}
+
 function stableSort(rows) {
   return [...rows].sort(
-    (a, b) => (b.weight ?? 1) - (a.weight ?? 1)
+    (a, b) => effWeight(b) - effWeight(a)
       || String(a.key ?? '').localeCompare(String(b.key ?? ''), 'zh'),
   );
 }
