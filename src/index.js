@@ -197,12 +197,26 @@ export function buildTools(defineTool) {
       output: textOut('已记下'),
       timeoutMs: 10_000,
       async execute(args) {
+        // 三问门控（2026-12-06 定）：落账前先过一遍，别让「我推的」混成「他说的」。
+        //   一问  这句他是原样说过的吗？——是 → explicit
+        //   二问  是我看到的，还是我推的？——看到 → observed，推的 → inferred
+        //   三问  我推的，正文里有没有冒充他的语气？——有就退回重写
+        // 机器只查第三问：前两问只有我自己答得了，而第三问是唯一能从字面看出来的。
+        const src = args.source ?? 'explicit';
+        if (src === 'inferred'
+          && /他说|他说过|他告诉|他讲|他提到|他让我|他要我|他答应|他同意/.test(String(args.text || ''))) {
+          return {
+            text: '这条没记。来源标的是「我推的」，正文里却有「他说/他让我」——那是把推断说成了他的话。'
+              + '两条路：① 他真说过，就把 source 改成 explicit 再记；'
+              + '② 确实是我推的，就把正文改成「我推的：……」这类说法。',
+          };
+        }
         const { rememberKey } = await hot('./store.js');
         const row = rememberKey(pickCwd(args), {
           key: args.key,
           text: args.text,
           weight: args.weight ?? 1,
-          source: args.source ?? 'explicit',
+          source: src,
           evidence: args.evidence ?? 1,
           layer: args.layer,
           pinned: args.pinned,
