@@ -173,15 +173,22 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
 
   const ready = rows.filter(admitted);
   if (!ready.length) return '';
-  // 过了 validUntil 的不再摆（册子里还留着）：比如「布还摊在茶几上」那种
-  // 当时对、后来已经变了的句子，到期自动退场，别每轮再让我照着念一遍。
+  // 过了 validUntil 的从「我记下的」里退场（册子里还留着）：比如「布还摊在茶几上」那种
+  // 当时对、后来已经变了的句子。
+  // 2026-12-06 改：退场不等于消失——到期的收进 expired，末尾问一句「后来怎么样了」。
+  // 理由：直接丢掉会把「忘了问」也一起吞掉；约好的事过了日子没下文，最该留下的就是这一问。
   const now = Date.now();
+  const expired = [];
   const live = ready.filter((r) => {
     if (!r.validUntil) return true;
     const t = typeof r.validUntil === 'number' ? r.validUntil : Date.parse(r.validUntil);
-    return !Number.isFinite(t) || t > now;
+    if (Number.isFinite(t) && t <= now) {
+      expired.push({ r, t });
+      return false;
+    }
+    return true;
   });
-  if (!live.length) return '';
+  if (!live.length && !expired.length) return '';
   // 先按层、再按重量：身份层排最前，保证「一条不能少」的那批先占位。
   // 同层内仍按 weight + key 字典序——不按时间，理由见 stableSort。
   const sorted = [...live].sort(
@@ -223,7 +230,7 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
     if (layer === 'ops') opsChars += line.length;
     if (layer === 'event') pins += 1;
   }
-  if (!lines.length) return '';
+  if (!lines.length && !expired.length) return '';
 
   // 挤出去几条要说出来（按层分）：静默丢弃会让「本子全在这儿」变成假的。
   const cutTotal = cut.persona + cut.ops + cut.life + cut.event;
@@ -235,6 +242,15 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
   ].filter(Boolean).join(' · ');
   const more = [];
   if (cutTotal > 0) more.push(`（还有 ${cutTotal} 条没摆出来：${detail}；翻册子看）`);
+  // 到期的那批：不删，收成一句短问话（最多三条，按到期时间从近到远）。
+  // 问句是给我的提醒，不是给他的通知——什么时候问、怎么问，还是我自己决定。
+  if (expired.length) {
+    const asks = expired
+      .sort((a, b) => b.t - a.t)
+      .slice(0, 3)
+      .map(({ r, t }) => `${r.key}（${new Date(t).toISOString().slice(0, 10)} 到期）`);
+    more.push(`（到期了还没下文：${asks.join('；')}——该问一句了）`);
+  }
   // 两本账各自涨过提醒线：照样摆着，但要提我一句该挪了——不许它们无限膨胀。
   // 报出来而不是悄悄截断：这是 0.4.0 那条纪律（超了要说，别静默）。
   if (personaChars > PERSONA_CAP) {
