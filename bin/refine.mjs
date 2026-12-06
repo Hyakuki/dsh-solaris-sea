@@ -27,6 +27,7 @@ import os from 'node:os';
 import process from 'node:process';
 import { patchedIndex, ensureFresh } from '../src/refresh.js?v=13';
 import { listSessions, readSessionMessages } from '../src/logs.js?v=12';
+import { checkEpisode, shrunkCheck } from '../src/speaker.js?v=2';
 
 // 无值开关（--write）不能把后面的参数吃掉——写成 `args[k] = 'true'`。
 // （backfill.mjs 第一次跑就踩过这个坑，静默变成「只报告」。）
@@ -228,6 +229,8 @@ if (cmd === 'list') {
   const globalRows = readGlobal();
   const missed = [];
   const bad = [];
+  const allFlags = [];
+  const shrunken = [];
   let ok = 0;
 
   for (const item of list) {
@@ -259,7 +262,23 @@ if (cmd === 'list') {
     }
     if (item.cat !== undefined) row.cat = String(item.cat);
 
+    // 落账前核对说话人（只列出来、不拦——看剧段里台词会误报）
+    const flags = checkEpisode(
+      { sid, from: live.from, to: live.to, cat: item.cat === undefined ? undefined : String(item.cat) },
+      head,
+      { cwd },
+      process.env,
+    );
+    if (flags && flags.length) {
+      allFlags.push({ sid, from: row.from, to: row.to, head, flags });
+    }
+
     const i1 = localRows.findIndex((r) => sameKey(r, sid, row.from, row.to));
+    // 缩水检查：新 head 比旧的短一大截 = 写崩了（搬自 companion-memory 的 note.mjs）。只提示不拦。
+    const prevHead = i1 >= 0 ? String(localRows[i1].head ?? '') : '';
+    if (shrunkCheck(head, prevHead)) {
+      shrunken.push({ sid, from: row.from, to: row.to, prev: prevHead, next: head });
+    }
     if (i1 >= 0) localRows[i1] = row; else localRows.push(row);
     const i2 = globalRows.findIndex((r) => sameKey(r, sid, row.from, row.to));
     if (i2 >= 0) globalRows[i2] = row; else globalRows.push(row);
@@ -280,6 +299,29 @@ if (cmd === 'list') {
     }
   } else if (ok) {
     console.log('（只是检查，没有写。加 --write 才落盘。）');
+  }
+
+  if (allFlags.length) {
+    const total = allFlags.reduce((n, x) => n + x.flags.length, 0);
+    console.log(`\n【说话人核对】挑出 ${total} 处可疑（只列出，一条都没拦）`);
+    for (const x of allFlags) {
+      console.log(`  ${x.sid.slice(0, 18)} ${x.from}-${x.to}  ${x.head}`);
+      for (const f of x.flags) console.log(`     · ${f.label}：「${f.quote}」— ${f.why}`);
+    }
+  } else if (ok) {
+    console.log('说话人核对：这批没挑出问题。');
+  }
+
+  if (shrunken.length) {
+    console.log(`\n【缩水】${shrunken.length} 条新写的人话比原来短了一大截（只提示，一条都没拦）`);
+    for (const x of shrunken) {
+      const a = x.prev.length;
+      const b = x.next.length;
+      const pct = a ? Math.round((b / a) * 100) : 0;
+      console.log(`  ${x.sid.slice(0, 18)} ${x.from}-${x.to}  旧 ${a} 字 → 新 ${b} 字（${pct}%）`);
+      console.log(`     旧：${x.prev.slice(0, 60)}`);
+      console.log(`     新：${x.next.slice(0, 60)}`);
+    }
   }
 } else if (cmd === 'drop') {
   const rows = readRefined().filter((r) => !sameKey(r, args.sid, Number(args.from), Number(args.to)));
