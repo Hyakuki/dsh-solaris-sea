@@ -55,8 +55,8 @@ function newestMtime(sessions) {
 /**
  * sid 归一化（2026-11-22 补）。
  *
- * 坑：`bin/refine.mjs put` 允许只给前缀（`--sid a1b2c3d4`），写进 refined.jsonl 的就是那 8 位；
- * 而 index.jsonl 里的段是完整 sid（`session-a1b2c3d4-...`）。
+ * 坑：`bin/refine.mjs put` 允许只给前缀（例如 `--sid a1b2c3d4`），写进 refined.jsonl 的就是那 8 位；
+ * 而 index.jsonl 里的段是完整 sid（形如 `session-a1b2c3d4-...`）。
  * 两边拼出来的键永远不相等——手写摘要写进去了，读的时候一条都认不出来。
  * 11-21 夜里写的 9 条里有 2 条第二天还是机器头，查了半天以为是段漂移，实际是这个。
  * 只取 `session-` 之后的前 8 位做键，两边就都是同一把钥匙。

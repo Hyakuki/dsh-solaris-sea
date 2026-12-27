@@ -14,7 +14,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import * as store from './store.js?v=3';
+import * as store from './store.js?v=11';
 import * as thoughts from './thoughts.js?v=1';
 
 const MAX_NOTES = 200;

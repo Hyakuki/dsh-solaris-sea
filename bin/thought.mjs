@@ -32,7 +32,7 @@ function stamp(ms) {
 const cmd = (process.argv[2] || 'list').toLowerCase();
 const cwdArg = arg('cwd', '');
 if (!cwdArg) {
-  console.error('要指定工作区：--cwd "<工作区>"');
+  console.error('要指定工作区：--cwd "<工作区路径>"');
   console.error('（别让脚本自己猜：process.cwd() 是终端所在目录，不是你的工作区）');
   process.exit(2);
 }

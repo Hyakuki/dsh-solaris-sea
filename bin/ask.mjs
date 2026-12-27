@@ -13,6 +13,7 @@
 
 import process from 'node:process';
 import { findEpisodes, traceSentence, readOriginal, listManual } from '../src/query.js';
+import { readResult } from '../src/show.js';
 
 const argv = process.argv.slice(2);
 const cmd = argv.shift();
@@ -28,6 +29,18 @@ if (dayFlag >= 0) { day = rest[dayFlag + 1]; rest.splice(dayFlag, 2); }
 const whoFlag = rest.indexOf('--who');
 let who;
 if (whoFlag >= 0) { who = rest[whoFlag + 1]; rest.splice(whoFlag, 2); }
+const seqFlag = rest.indexOf('--seq');
+let seq;
+if (seqFlag >= 0) { seq = rest[seqFlag + 1]; rest.splice(seqFlag, 2); }
+const quoteFlag = rest.indexOf('--quote');
+let quote;
+if (quoteFlag >= 0) { quote = rest[quoteFlag + 1]; rest.splice(quoteFlag, 2); }
+const keyFlag = rest.indexOf('--key');
+let manualKey;
+if (keyFlag >= 0) { manualKey = rest[keyFlag + 1]; rest.splice(keyFlag, 2); }
+const knownFlag = rest.indexOf('--knownBy');
+let knownBy;
+if (knownFlag >= 0) { knownBy = rest[knownFlag + 1]; rest.splice(knownFlag, 2); }
 
 function printEpisodes(rows) {
   if (rows.length === 0) { console.log('（没找到）'); return; }
@@ -37,8 +50,14 @@ function printEpisodes(rows) {
       ? `  说话：${[v.he ? `他 ${v.he}` : '', v.me ? `我 ${v.me}` : '', v.tool ? `工具 ${v.tool}` : ''].filter(Boolean).join(' / ')}`
       : '';
     console.log(`#${ep.id}  ${ep.when}  w=${ep.weight}${voices}  [${ep.sid.slice(0, 18)} · seq ${ep.from}-${ep.to}]${ep.match === 'weak' ? '  〔弱匹配〕' : ''}${ep.rawHit ? `  〔原话命中：${ep.matched}〕` : ''}`);
+    if (ep.pointerWarning) console.log(`    ⚠ ${ep.pointerWarning}`);
     console.log(`    ${ep.head}`);
     if (ep.points?.length) console.log(`    要点：${ep.points.join(' / ')}`);
+    if (ep.why?.length) console.log(`    为什么：${ep.why.slice(0, 5).join('；')}`);
+    if (ep.anchor) {
+      const a = ep.anchor;
+      console.log(`    锚点：seq ${a.seq} ${a.who}${a.exact ? '' : '（近似）'}「${a.quote}${a.truncated ? '…' : ''}」 字符 ${a.charStart}-${a.charEnd}`);
+    }
     for (const line of ep.rawLines ?? []) console.log(`    原话：${line}`);
     if (ep.kw?.length) console.log(`    关键词：${ep.kw.join(' ')}`);
   }
@@ -51,13 +70,21 @@ if (cmd === 'find') {
   console.log(r.note);
   for (const h of r.hits) console.log(`  [${h.who}] ${h.when} seq=${h.seq} ${h.text}`);
 } else if (cmd === 'read') {
-  const r = readOriginal({ cwd, sid: rest[0], from: Number(rest[1]), to: Number(rest[2]) });
-  if (!r.ok) console.log(r.reason);
-  for (const m of r.msgs) console.log(`${m.when} ${m.who}> ${m.text.replace(/\n/g, ' ').slice(0, 120)}`);
+  const r = readOriginal({ cwd, sid: rest[0], from: Number(rest[1]), to: Number(rest[2]), seq, quote });
+  console.log(readResult(r));
 } else if (cmd === 'manual') {
-  const rows = listManual({ cwd, query: rest[0] });
+  const rows = listManual({ cwd, query: rest[0], key: manualKey, knownBy });
   if (rows.length === 0) console.log('（空）');
-  for (const r of rows) console.log(`[${r.key}] w=${r.weight}  ${r.text.slice(0, 100)}`);
+  for (const r of rows) {
+    const meta = [`w=${r.weight}`];
+    if (r.origin && r.origin !== '他说的') meta.push(r.origin);
+    if (r.external) meta.push('external');
+    if (r.taint) meta.push('TAINT');
+    if (r.knownBy?.length) meta.push(`knownBy=${r.knownBy.join('/')}`);
+    if (r.status && r.status !== 'active') meta.push(r.status);
+    if (r.kind) meta.push(r.kind + (r.due ? `:${r.due}` : r.date ? `:${r.date}` : ''));
+    console.log(`[${r.id || ''}] ${r.key} ${meta.join(' ')}  ${String(r.text ?? '').slice(0, 100)}`);
+  }
 } else {
   console.log('用法：node bin/ask.mjs find|trace|read|manual ... [--cwd <工作区>]');
 }

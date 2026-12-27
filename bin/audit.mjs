@@ -22,7 +22,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else { args[k.slice(2)] = next; i++; }
 }
 
-const cwd = args.cwd || '<工作区>';
+const cwd = args.cwd || process.env.SEA_CWD || process.cwd();
 const listFile = args.list || 'check-list.json';
 const outFile = args.out || 'audit-out.txt';
 const SKIP = new Set(['猜测词', '绝对说法', '太长']);

@@ -19,7 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { seaRoot, loadIndexAt } from '../src/store.js?v=9';
+import { seaRoot, loadIndexAt, manualLatestRows, manualStatus } from '../src/store.js?v=11';
 import { listAllSessions, readRange } from '../src/logs.js?v=9';
 import { fmtTime } from '../src/query.js?v=9';
 
@@ -80,10 +80,20 @@ for (const key of workspaces) {
   const orphan = [...refinedKeys].filter((k) => !liveKeys.has(k)).length;
   const covered = [...liveKeys].filter((k) => refinedKeys.has(k)).length;
 
+  const latestManual = manualLatestRows(manual.rows);
+  const pending = latestManual.filter((r) => manualStatus(r) === 'pending');
+  const superseded = latestManual.filter((r) => manualStatus(r) === 'superseded');
   console.log(`[${key}]`);
   console.log(
-    `  索引 ${idx.length} 段 · 手写摘要 ${refinedKeys.size} 条（覆盖 ${covered} 段）· 特意记 ${manual.rows.length} 条`,
+    `  索引 ${idx.length} 段 · 手写摘要 ${refinedKeys.size} 条（覆盖 ${covered} 段）· 特意记 ${latestManual.length} 条`
+      + (pending.length ? ` · 待核对 ${pending.length}` : '')
+      + (superseded.length ? ` · 已被取代 ${superseded.length}` : ''),
   );
+  if (pending.length) {
+    const msg = `待核对 ${pending.length} 条：${pending.map((r) => r.key).join('；').slice(0, 120)}`;
+    console.log(`  · ${msg}`);
+    warns.push(`${key}: ${msg}`);
+  }
 
   if (index.bad || refined.bad || manual.bad) {
     const msg = `解析失败：index ${index.bad} / refined ${refined.bad} / manual ${manual.bad} 行`;

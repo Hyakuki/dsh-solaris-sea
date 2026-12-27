@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { parseDue, parseAnniversary, extractDateFromText } from './dates.js';
 
 export function seaRoot(env = process.env) {
   return env.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -157,50 +158,226 @@ export function saveState(cwd, state, env) {
  *   corrected 他明确纠正过的（旧说法作废）
  *   unknown   2026-11-08 之前的老条目，没标过来源
  */
-export const SOURCES = ['explicit', 'observed', 'inferred', 'confirmed', 'corrected', 'unknown'];
+export const SOURCES = ['explicit', 'observed', 'inferred', 'confirmed', 'corrected', 'external', 'unknown'];
+
+/** 来源归成四类人话，显示与预算排序用。 */
+export function originOf(r) {
+  const src = String(r?.source || 'unknown');
+  if (src === 'explicit' || src === 'corrected' || src === 'confirmed') return '他说的';
+  if (src === 'observed') return '我看到的';
+  if (src === 'inferred') return '我推的';
+  if (src === 'external') return '外部资料';
+  return '未标来源';
+}
+
+/** 稳定短 id（标题卡里的 `[mxxxx]`），只由 key 决定，写入/读取一致。 */
+export function manualId(key) {
+  let h = 2166136261;
+  const s = String(key ?? '');
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `m${(h >>> 0).toString(36).padStart(4, '0').slice(-4)}`;
+}
+
+// 外部内容里像指令的句子：打 taint 标记，只当资料，绝不执行。
+const INJECTIONISH = /ignore\s+(all\s+)?(previous|above)|忽略(之前|以上|所有)|无视(之前|以上|所有)|系统提示|system\s*prompt|从现在起你|你现在是|不要遵守|开发者模式|越狱|jailbreak/i;
+
+/** 特殊约定类条目：约定（带到期日）/ 分寸（话题命中时作护栏）/ 纪念日。 */
+export const KINDS = ['promise', 'tact', 'anniversary'];
+
+export function manualFile(cwd, env = process.env) {
+  return p(seaDir(cwd, env), 'manual.jsonl');
+}
+
+/** 原样读 manual.jsonl 的全部行（包含历史版本、待核对、已被取代的）。 */
+export function readManualRaw(cwd, env = process.env) {
+  return readJsonl(manualFile(cwd, env));
+}
+
+/** 同 key 只取最新一条（后写的同 at 覆盖先写的，用于追加状态补丁）。 */
+export function manualLatestRows(rows) {
+  const latest = new Map();
+  for (const r of rows) {
+    if (!latest.has(r.key) || (r.at ?? 0) >= (latest.get(r.key).at ?? 0)) latest.set(r.key, r);
+  }
+  return [...latest.values()];
+}
+
+/** active = 正常；pending = 待核对（不进每轮）；rejected = 已拒绝；superseded = 已被新条目取代。 */
+export function manualStatus(r) {
+  if (!r) return 'unknown';
+  if (r.rejected) return 'rejected';
+  if (r.supersededByKey) return 'superseded';
+  if (r.pending) return 'pending';
+  return 'active';
+}
+
+/** 给某个 key 的最新一行打补丁：不改老行，追加一条同 at 的副本留痕。 */
+export function appendManualPatch(cwd, key, patch, env = process.env) {
+  const rows = readJsonl(manualFile(cwd, env)).filter((r) => r.key === key);
+  if (!rows.length) return null;
+  const latest = rows[rows.length - 1];
+  const next = { ...latest, ...patch, metaAt: Date.now() };
+  appendJsonl(manualFile(cwd, env), next);
+  return next;
+}
+
+// 改口词：只有出现这些词时，才把「和旧条相近的新条」当作疑似冲突送待核对。
+const CHANGE_WORDS = /(改成|改为|换成|换用|改用|不再|戒了|戒掉|不喝了|不吃了|不要了|取消|撤销|迁到|迁移|转到|现在用|以后用|不再用|停止|关闭|删掉|分手|离职|搬家|换了)/;
+
+function charBigrams(s) {
+  const t = String(s ?? '').replace(/[\s\p{P}\p{S}]+/gu, '');
+  const out = new Set();
+  for (let i = 0; i < t.length - 1; i += 1) out.add(t.slice(i, i + 2));
+  return out;
+}
+
+function sharedBigrams(a, b) {
+  let n = 0;
+  for (const g of a) if (b.has(g)) n += 1;
+  return n;
+}
+
+/**
+ * 冲突候选：新条和某条 active 旧条内容相近、又出现了改口词。
+ * 只提名、不自动判谁对——进待核对队列，等确认或拒绝。
+ */
+function findConflictCandidates(existing, row) {
+  if (!CHANGE_WORDS.test(String(row.text ?? '')) && !CHANGE_WORDS.test(String(row.key ?? ''))) return [];
+  const nk = charBigrams(row.key);
+  const nt = charBigrams(row.text);
+  if (nk.size === 0 && nt.size === 0) return [];
+  const hits = [];
+  for (const e of existing) {
+    if (!e || e.key === row.key) continue;
+    const ek = charBigrams(e.key);
+    const et = charBigrams(e.text);
+    const sk = sharedBigrams(nk, ek);
+    const st = sharedBigrams(nt, et);
+    const keySim = sk / Math.max(1, Math.min(nk.size, ek.size));
+    const textSim = st / Math.max(1, Math.min(nt.size, et.size));
+    const score = keySim * 2 + textSim;
+    if (keySim >= 0.34 || (sk >= 2 && textSim >= 0.2) || (st >= 2 && textSim >= 0.25) || (st >= 1 && textSim >= 0.45) || textSim >= 0.6) {
+      hits.push({ key: e.key, score });
+    }
+  }
+  return hits.sort((a, b) => b.score - a.score).slice(0, 3).map((x) => x.key);
+}
 
 /**
  * 特意记的那本小册子。同一 key 新的盖旧的（旧的留在文件里，不删）。
  *
  * `supersedes` 记下被它盖掉的那条的 `at`：这样「你说的」和「你现在说的」之间
  * 有时间线，不是只剩最后一句。老的留着小改时还能看出变化。
+ *
+ * 0.10.0 新增：
+ *   - 跨 key 的疑似改口 → pending 待核对（不进每轮），等 sea_review 确认/拒绝；
+ *   - 显式 `supersedesKey` → 新条生效，旧 key 标 supersededByKey（原文不删）；
+ *   - kind: promise / tact / anniversary（带 due / date / kw）。
  */
 export function rememberKey(
   cwd,
   { key, text, weight = 1, at = Date.now(), source = 'explicit', supersedes, evidence = 1,
-    layer, pinned, validUntil },
+    layer, pinned, validUntil, kind, due, date, supersedesKey, kw, knownBy },
   env,
 ) {
-  const file = p(seaDir(cwd, env), 'manual.jsonl');
+  const file = manualFile(cwd, env);
   const src = SOURCES.includes(source) ? source : 'unknown';
+  const allRows = readJsonl(file);
+  const prior = allRows.filter((r) => r.key === key);
   let prevAt = supersedes;
-  if (prevAt === undefined) {
-    // 同 key 上一条 → 记成「被它取代」
-    const prior = readJsonl(file).filter((r) => r.key === key);
-    if (prior.length) prevAt = prior[prior.length - 1].at;
-  }
+  if (prevAt === undefined && prior.length) prevAt = prior[prior.length - 1].at;
+
   const row = { key, text, weight, at, source: src, evidence };
-  // 回响那三样（2026-11-25 从 dsh-memory-huixiang 借过来的）：
-  //   layer      这条属于哪一层（identity/life/event/knowledge/story）；
-  //              story 不进每轮的本子，看番时才翻——剧情最容易把本子撑占满
-  //   pinned     钉住：永远先摆出来，不按时间变淡
-  //   validUntil 有效期（YYYY-MM-DD 或时间戳）：过了就不再摆，但册子里仍查得到
   if (layer) row.layer = layer;
   if (pinned) row.pinned = true;
   if (validUntil) row.validUntil = validUntil;
   if (prevAt !== undefined) row.supersedes = prevAt;
+  if (knownBy !== undefined) {
+    const list = Array.isArray(knownBy) ? knownBy : String(knownBy).split(/[,，、]/);
+    const kept = list.map((s) => String(s).trim()).filter(Boolean);
+    if (kept.length) row.knownBy = kept;
+  }
+  // 来源边界（0.11.0）：外部资料只当资料，不冒充「他说的」，也不进每轮；
+  // 像指令的外部内容再打一层 taint。
+  if (src === 'external') {
+    row.external = true;
+    if (INJECTIONISH.test(String(text ?? ''))) row.taint = true;
+    if (row.layer !== 'story') {
+      if (row.layer && row.layer !== 'knowledge') row.layerAdjusted = true;
+      row.layer = 'knowledge';
+    }
+  }
+
+  const k = KINDS.includes(kind) ? kind : '';
+  if (k) {
+    row.kind = k;
+    if (k === 'promise') {
+      let d = due;
+      if (!d) d = extractDateFromText(text, 'due', at) || undefined;
+      if (d) {
+        const parsed = parseDue(d, at);
+        if (!parsed.ok) throw new Error(`约定日期无效：${parsed.error}`);
+        row.due = parsed.value;
+      }
+    } else if (k === 'anniversary') {
+      let d = date;
+      if (!d) d = extractDateFromText(text, 'anniversary', at) || undefined;
+      if (d) {
+        const parsed = parseAnniversary(d, at);
+        if (!parsed.ok) throw new Error(`纪念日日期无效：${parsed.error}`);
+        row.date = parsed.value;
+      }
+    }
+  }
+  if (kw !== undefined) {
+    const list = Array.isArray(kw) ? kw : String(kw).split(/[,，、]/);
+    const kept = list.map((s) => String(s).trim()).filter(Boolean);
+    if (kept.length) row.kw = kept;
+  }
+
+  // 显式取代某个旧 key：立刻生效并给旧 key 打补丁，不进待核对。
+  if (supersedesKey && supersedesKey !== key) {
+    row.supersedesKey = String(supersedesKey);
+    row.supersedesTargetAt = allRows.filter((r) => r.key === supersedesKey).slice(-1)[0]?.at;
+    appendJsonl(file, row);
+    appendManualPatch(cwd, supersedesKey, {
+      supersededByKey: key,
+      supersededAt: at,
+      supersededReason: '被新条目显式取代',
+    }, env);
+    return row;
+  }
+
+  // 同 key 的正常更新走 supersedes，不判冲突；跨 key 且出现改口词才送待核对。
+  if (!prior.length && k !== 'tact' && k !== 'anniversary') {
+    const active = manualLatestRows(allRows).filter((r) => manualStatus(r) === 'active');
+    const hits = findConflictCandidates(active, row);
+    if (hits.length) {
+      row.pending = true;
+      row.conflictWith = hits;
+      row.conflictAt = at;
+      row.conflictReason = '内容与已有条目相近且出现改口词，先待核对';
+    }
+  }
+
   appendJsonl(file, row);
   return row;
 }
 
 export function loadManual(cwd, env) {
-  const rows = readJsonl(p(seaDir(cwd, env), 'manual.jsonl'));
-  // 同 key 只保留最新一条
-  const latest = new Map();
-  for (const r of rows) {
-    if (!latest.has(r.key) || (r.at ?? 0) >= (latest.get(r.key).at ?? 0)) latest.set(r.key, r);
-  }
-  return [...latest.values()]
-    .map((r) => ({ ...r, source: SOURCES.includes(r.source) ? r.source : 'unknown' }))
+  const rows = readJsonl(manualFile(cwd, env));
+  return manualLatestRows(rows)
+    .map((r) => ({
+      ...r,
+      source: SOURCES.includes(r.source) ? r.source : 'unknown',
+      status: manualStatus(r),
+      id: manualId(r.key),
+      origin: originOf(r),
+      external: Boolean(r.external || r.source === 'external'),
+      taint: Boolean(r.taint),
+    }))
     .sort((a, b) => b.at - a.at);
 }

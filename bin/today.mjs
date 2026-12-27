@@ -16,7 +16,7 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2));
-const cwd = args.cwd || '<工作区>';
+const cwd = args.cwd || process.env.SEA_CWD || process.cwd();
 ensureFresh(process.env, 0);
 
 const rows = patchedIndex(cwd);

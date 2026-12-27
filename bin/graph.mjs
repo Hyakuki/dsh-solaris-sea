@@ -317,7 +317,15 @@ console.log(`写到：${outFile}`);
 try {
   const tplPath = new URL('../web/graph-template.html', import.meta.url);
   const tpl = fs.readFileSync(tplPath, 'utf8');
-  const html = tpl.replace('/*__DATA__*/ { nodes: [], edges: [], arms: [], stats: {} }', JSON.stringify(out));
+  // 中心名字默认「我」；本地可在忽略文件 graph.local.json 写 {"coreName":"..."} 覆盖。
+  let coreName = process.env.SEA_CORE_NAME || '我';
+  try {
+    const local = JSON.parse(fs.readFileSync(new URL('../graph.local.json', import.meta.url), 'utf8'));
+    if (local?.coreName) coreName = String(local.coreName);
+  } catch { /* 没有本地配置就用默认 */ }
+  const html = tpl
+    .replace("const CORE_NAME = '我';", `const CORE_NAME = ${JSON.stringify(coreName)};`)
+    .replace('/*__DATA__*/ { nodes: [], edges: [], arms: [], stats: {} }', JSON.stringify(out));
   const htmlFile = path.join(path.dirname(outFile), 'graph.html');
   fs.writeFileSync(htmlFile, html, 'utf8');
   console.log(`网页：${htmlFile}`);

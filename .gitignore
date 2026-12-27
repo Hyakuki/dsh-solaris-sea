@@ -7,3 +7,8 @@ tmp/
 audit-out.txt
 readday-out.txt
 清单-23段.md
+
+# 本地私有配置与草稿，不进仓库
+*.local.json
+*.local.txt
+.scratch/

@@ -2,15 +2,19 @@
 // 悬空的原因：切段规则改过一次，整条会话的段边界重排，老的 from/to 对不上任何现存段。
 // 原话没丢（还在会话日志里），丢的只是我手写的那句人话摘要——所以按 seq 落点重锚一下。
 //
-// 用法：node bin/repair.mjs [--write]
+// 用法：node bin/repair.mjs [--cwd <工作区>] [--write]
 //   不带 --write 只报告；带 --write 才落盘（先备份 refined.jsonl）。
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { seaDir } from '../src/store.js';
 
-const WORKSPACE = '<工作区>';
-const dir = path.join(os.homedir(), '.dsh', 'solaris-sea', WORKSPACE);
+const argv = process.argv.slice(2);
+const cwdIdx = argv.indexOf('--cwd');
+const cwd = cwdIdx >= 0 && argv[cwdIdx + 1] && !argv[cwdIdx + 1].startsWith('--')
+  ? argv[cwdIdx + 1]
+  : (process.env.SEA_CWD || process.cwd());
+const dir = seaDir(cwd);
 const readJsonl = f => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 const eps = readJsonl(path.join(dir, 'index.jsonl'));
 const refs = readJsonl(path.join(dir, 'refined.jsonl'));

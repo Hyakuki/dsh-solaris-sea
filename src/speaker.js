@@ -10,7 +10,28 @@
  * 列出来给我看，我在下一次写的时候改。
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readOriginal } from './query.js';
+
+/**
+ * 用户称呼别称：可用环境变量 DSH_SOLARIS_USER_ALIASES 或插件根目录下
+ * 本地忽略文件 user-alias.local.txt（逗号/换行分隔）配置，不写死在仓库里。
+ */
+function userAliases() {
+  const raw = [];
+  if (process.env.DSH_SOLARIS_USER_ALIASES) raw.push(process.env.DSH_SOLARIS_USER_ALIASES);
+  try {
+    raw.push(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'user-alias.local.txt'), 'utf8'));
+  } catch { /* 没有本地别称文件就用默认 */ }
+  return raw.join(',')
+    .split(/[,，、\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+}
+const WHO = ['他', '对方', ...userAliases()].join('|');
 
 /** 去掉空白、标点、符号，统一小写。 */
 const norm = (s) => String(s ?? '').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
@@ -35,12 +56,19 @@ function cover(g, t) {
 const QUOTE_RE = /[“"「『]([^”"」』]{2,80})[”"」』]/g;
 
 /** 「他说 / 对方说 / 他让我 / 他答应」后面那截。 */
-const CLAIM_RE =
-  /(?:他|对方)(?:又|还|就|也|先|只)?(?:说|问|答应|讲|让|叫|同意|觉得|提到|告诉)(?:过|了)?[:：，]?([^。；！？\n]{2,60})/g;
+const CLAIM_RE = new RegExp(
+  `(?:${WHO})(?:又|还|就|也|先|只)?(?:说|问|答应|讲|让|叫|同意|觉得|提到|告诉)(?:过|了)?[:：，]?([^。；！？\\n]{2,60})`,
+  'g',
+);
 
 /** 只抓「转述」，不抓「他刚才说的那句」这类当场承接——那种不需要查出处。 */
-const REPORT_RE =
-  /(?:他|对方)(?:说|答应|同意|让|叫|告诉我|提到)(?:过|了)?[:：，]?([^。；！？\n]{4,60})/g;
+const REPORT_RE = new RegExp(
+  `(?:${WHO})(?:说|答应|同意|让|叫|告诉我|提到)(?:过|了)?[:：，]?([^。；！？\\n]{4,60})`,
+  'g',
+);
+
+/** 引号前面是不是「转述他」的引导语。 */
+const LEAD_RE = new RegExp(`(?:${WHO})(?:又|还|就|也)?(?:说|讲|问|告诉|提到)(?:过|了)?[:：，\\s]*$`);
 
 function rowsOf(rows) {
   return (rows ?? [])
@@ -80,7 +108,7 @@ export function speakerFlags(head, rows, opts = {}) {
       // head 里带引号的常常是术语、我自己说过的话、我在自我引用（「晚安」「补不出来的部分」），
       // 那些本来就该是我的话，全量扫是 10 条里 10 条误报（2026-12-06 实测第二轮）。
       const lead = text.slice(Math.max(0, m.index - 16), m.index);
-      if (!/(?:他|对方)(?:又|还|就|也)?(?:说|讲|问|告诉|提到)(?:过|了)?[:：，\s]*$/.test(lead)) continue;
+      if (!LEAD_RE.test(lead)) continue;
       const q = norm(m[1]);
       if (q.length < 4) continue;
       // 代码、JSON、路径、英文缩写不算「原话」——head 里常有 {"url": "..."} 这类被误当成引号句。

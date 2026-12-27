@@ -13,10 +13,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadManual, seaRoot } from './store.js';
+import {
+  loadManual, seaRoot, manualStatus, manualLatestRows, manualId, writeFileAtomic,
+} from './store.js?v=11';
+import { promiseDueInfo, anniversaryInfo, todayKey, daysBetween } from './dates.js';
 
 const HEAD = '【索拉里斯之海 · 我记下的】（不是原话，是当时特意记的）';
-const TAIL = '（要全文就翻册子 sea_manual；这里只给意思。）';
+const TAIL = '（人格/操作层是正文；其余只摆标题卡和 id，要正文用 sea_manual 按 id 或线索查。）';
 
 /**
  * 来源标记。空白 = 他自己说的（或 2026-11-08 前没标过的老条目）。
@@ -27,6 +30,7 @@ const SOURCE_TAG = {
   observed: '（我看到）',
   confirmed: '（已证实）',
   corrected: '（他纠正过）',
+  external: '（外部资料·只当资料）',
 };
 
 /** cwd 缺失时，挑「有手册、且最近改过」的那个工作区，别读成 DSH 进程目录。 */
@@ -137,7 +141,7 @@ const LAYER_RANK = { persona: 0, identity: 0, ops: 1, life: 2, event: 3, knowled
 // 砍人格层＝丢人格，比多花几个 token 严重得多。
 // 2026-11-30 实测出来的数，不是拍的：25 条人格条目合计 3212 字，15 条操作规则能摆进预算的是 1205 字。
 // 这两条线不是「目标」，是「涨到这里我该停下来想一想」的刻度；哪天过了它，会自己喊。
-const PERSONA_CAP = 3400;
+const PERSONA_CAP = 3500;
 const OPS_CAP = 1400;
 const EVENT_PIN_MAX = 4;    // 事件层最多摆几条「钉子」
 
@@ -151,7 +155,53 @@ function layerOf(r) {
 
 // budget：身份层全摆要 ~3100 字，生活层全摆要 ~1700 字，事件层只放 4 条钉子 ~560 字。
 // 3200 只够身份层，生活层会被整层挤空——那样分层就白做了。4900 是三层的实际和。
-export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env } = {}) {
+
+function cleanText(s) {
+  return String(s ?? '').replace(/[\s，。！？、；：""''（）()《》〈〉…—\-~!?,.;:"'`]+/g, '');
+}
+
+function bigramsOf(s) {
+  const t = cleanText(s);
+  const out = new Set();
+  for (let i = 0; i < t.length - 1; i += 1) out.add(t.slice(i, i + 2));
+  return out;
+}
+
+/** 分寸条目是否跟当前话题沾边（或钉住）。 */
+export function tactRelevant(r, recentText) {
+  if (r?.pinned) return true;
+  const hay = cleanText(recentText);
+  if (!hay) return false;
+  const kw = Array.isArray(r.kw) ? r.kw : [];
+  for (const k of kw) {
+    const t = cleanText(k);
+    if (t && hay.includes(t)) return true;
+  }
+  const parts = String(r.key ?? '').split(/[\/、,，|｜·—\-\s：:；;（）()\[\]【】]+/)
+    .map(cleanText)
+    .filter((x) => x.length >= 2);
+  if (parts.some((p) => hay.includes(p))) return true;
+  const a = bigramsOf(r.key);
+  const b = bigramsOf(hay);
+  let shared = 0;
+  for (const g of a) if (b.has(g)) shared += 1;
+  return shared >= 2 && shared / Math.max(1, Math.min(a.size, b.size)) >= 0.25;
+}
+
+function loadPromiseState(env) {
+  try {
+    const file = path.join(seaRoot(env), 'promise-state.json');
+    if (!fs.existsSync(file)) return { lastShown: {} };
+    const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!obj || typeof obj !== 'object') return { lastShown: {} };
+    if (!obj.lastShown || typeof obj.lastShown !== 'object') obj.lastShown = {};
+    return obj;
+  } catch {
+    return { lastShown: {} };
+  }
+}
+
+export function memoText({ cwd, maxItems = 80, budget = 4900, env = process.env, recentText = '' } = {}) {
   let rows = [];
   try {
     rows = cwd ? loadManual(cwd, env) : [];
@@ -162,16 +212,21 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
     const f = fallbackCwd(env);
     if (!f) return '';
     const all = readRows(f);
-    const latest = new Map();
-    for (const r of all) {
-      const prev = latest.get(r.key);
-      if (!prev || (r.at ?? 0) > (prev.at ?? 0)) latest.set(r.key, r);
-    }
-    rows = [...latest.values()];
+    rows = manualLatestRows(all).map((r) => ({
+      ...r,
+      source: r.source || 'unknown',
+      id: manualId(r.key),
+    }));
   }
   if (!rows.length) return '';
 
-  const ready = rows.filter(admitted);
+  // 待核对、已拒绝、已被取代的，都不进每轮（但仍在册子里留痕）。
+  const pendingCount = rows.filter((r) => manualStatus(r) === 'pending').length;
+  const activeRows = rows.filter((r) => manualStatus(r) === 'active');
+  // 来源边界（0.11.0）：外部资料（及像指令的 taint）不冒充他说的、不进每轮，
+  // 只留在册子里由 sea_manual / sea_recall 带 [外部] 标签按需查。
+  const safeRows = activeRows.filter((r) => !r.external && !r.taint);
+  const ready = safeRows.filter(admitted);
   if (!ready.length) return '';
   // 过了 validUntil 的从「我记下的」里退场（册子里还留着）：比如「布还摊在茶几上」那种
   // 当时对、后来已经变了的句子。
@@ -189,17 +244,84 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
     return true;
   });
   if (!live.length && !expired.length) return '';
-  // 先按层、再按重量：身份层排最前，保证「一条不能少」的那批先占位。
-  // 同层内仍按 weight + key 字典序——不按时间，理由见 stableSort。
-  const sorted = [...live].sort(
-    (a, b) => (LAYER_RANK[layerOf(a)] ?? 9) - (LAYER_RANK[layerOf(b)] ?? 9)
-      || (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
-      || (b.weight ?? 1) - (a.weight ?? 1)
-      || String(a.key ?? '').localeCompare(String(b.key ?? ''), 'zh'),
-  );
 
   const lines = [];
+  const special = [];
   let used = HEAD.length + TAIL.length;
+
+  // ── 特殊账：分寸 / 约定 / 纪念日 ───────────────────────────────
+  const tagOf = (r) => SOURCE_TAG[r.source] ?? '';
+
+  // 分寸：只在相关话题命中（或钉住）时作为护栏出现；不相关就不占每轮。
+  const tactRows = live
+    .filter((r) => r.kind === 'tact' && tactRelevant(r, recentText))
+    .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+      || (b.weight ?? 1) - (a.weight ?? 1)
+      || String(a.key ?? '').localeCompare(String(b.key ?? ''), 'zh'))
+    .slice(0, 5);
+  for (const r of tactRows) {
+    let text = String(r.text ?? '').replace(/\s+/g, ' ').trim();
+    if (text.length > 160) text = text.slice(0, 160) + '…';
+    const line = `· 〔分寸〕${r.key}：${text}${tagOf(r) ? `　${tagOf(r)}` : ''}`;
+    if (used + line.length <= budget) { special.push(line); used += line.length; }
+  }
+
+  // 约定：14 天内或已逾期的才进每轮；逾期越久提醒越稀（1 天 → 3 天 → 7 天）。
+  const pstate = loadPromiseState(env);
+  let pstateChanged = false;
+  const today = todayKey(now);
+  const promises = live
+    .filter((r) => r.kind === 'promise')
+    .map((r) => ({ r, info: promiseDueInfo(r.due, now) }))
+    .filter((x) => x.info && x.info.days <= 14)
+    .sort((a, b) => a.info.days - b.info.days || (b.r.weight ?? 1) - (a.r.weight ?? 1));
+  let promiseShown = 0;
+  for (const { r, info } of promises) {
+    if (promiseShown >= 6) break;
+    if (info.overdue && !r.pinned) {
+      const od = -info.days;
+      const cadence = od <= 3 ? 1 : od <= 14 ? 3 : 7;
+      const last = pstate.lastShown[r.key];
+      if (last && daysBetween(last, today) != null && daysBetween(last, today) < cadence) continue;
+      pstate.lastShown[r.key] = today;
+      pstateChanged = true;
+    }
+    let text = String(r.text ?? '').replace(/\s+/g, ' ').trim();
+    if (text.length > 90) text = text.slice(0, 90) + '…';
+    const line = `· 〔约定〕${r.key}：${text}（${info.label}${r.due ? ` · ${r.due}` : ''}）${tagOf(r) ? `　${tagOf(r)}` : ''}`;
+    if (used + line.length > budget) continue;
+    special.push(line);
+    used += line.length;
+    promiseShown += 1;
+  }
+  if (pstateChanged) {
+    try {
+      fs.mkdirSync(seaRoot(env), { recursive: true });
+      writeFileAtomic(path.join(seaRoot(env), 'promise-state.json'), JSON.stringify(pstate));
+    } catch { /* 记不上就下次再提醒 */ }
+  }
+
+  // 纪念日：MM-DD 每年一次；YYYY-MM-DD 只在当年的前一天和当天出现。
+  for (const r of live.filter((x) => x.kind === 'anniversary')) {
+    const info = anniversaryInfo(r.date, now);
+    if (!info) continue;
+    let text = String(r.text ?? '').replace(/\s+/g, ' ').trim();
+    if (text.length > 70) text = text.slice(0, 70) + '…';
+    const line = `· 〔纪念日〕${r.key}：${text}（${info.label}${r.date ? ` · ${r.date}` : ''}）`;
+    if (used + line.length <= budget) { special.push(line); used += line.length; }
+  }
+
+  // 先按层、再按重量：身份层排最前，保证「一条不能少」的那批先占位。
+  // 同层内仍按 weight + key 字典序——不按时间，理由见 stableSort。
+  const sorted = [...live]
+    .filter((r) => !['tact', 'promise', 'anniversary'].includes(r.kind))
+    .sort(
+      (a, b) => (LAYER_RANK[layerOf(a)] ?? 9) - (LAYER_RANK[layerOf(b)] ?? 9)
+        || (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+        || (b.weight ?? 1) - (a.weight ?? 1)
+        || String(a.key ?? '').localeCompare(String(b.key ?? ''), 'zh'),
+    );
+
   let personaChars = 0;
   let opsChars = 0;
   let pins = 0;
@@ -215,14 +337,27 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
       continue;
     }
     const cap = (r.weight ?? 1) >= 3 ? 140 : 90;
-    let text = String(r.text ?? '').replace(/\s+/g, ' ').trim();
+    const plain = String(r.text ?? '').replace(/\s+/g, ' ').trim();
+    let text = plain;
     if (text.length > cap) text = text.slice(0, cap) + '…';
-    // 来源标记：只有「他自己说的」不标，别的都说清楚是怎么来的。
-    // 不标不等于默认是他说的——老条目（unknown）也不标，那批本来就掺着。
-    const tag = SOURCE_TAG[r.source];
-    const line = `· ${r.key}：${text}${tag ? `　${tag}` : ''}`;
+    // 0.11.0 标题卡：生活/事件层只摆 id + 线索 + 标签，正文留在册子里按需展开；
+    // 人格/操作层每轮必读，仍摆正文。
+    const isCard = layer === 'life' || layer === 'event';
+    let line;
+    if (isCard) {
+      const tags = [];
+      if (r.pinned) tags.push('钉');
+      if (SOURCE_TAG[r.source]) tags.push(SOURCE_TAG[r.source].replace(/[（）]/g, ''));
+      if (Array.isArray(r.knownBy) && r.knownBy.length) tags.push(`知情:${r.knownBy.join('/')}`);
+      const hook = plain.length > 24 ? `${plain.slice(0, 24)}…` : plain;
+      line = `· [${r.id || manualId(r.key)}] ${r.key}${tags.length ? `〔${tags.join('·')}〕` : ''} — ${hook}`;
+    } else {
+      // 来源标记：只有「他自己说的」不标，别的都说清楚是怎么来的。
+      const tag = SOURCE_TAG[r.source];
+      line = `· ${r.key}：${text}${tag ? `　${tag}` : ''}`;
+    }
     // 条数和总预算
-    if (lines.length >= maxItems) { cut[layer] += 1; continue; }
+    if (special.length + lines.length >= maxItems) { cut[layer] += 1; continue; }
     if (used + line.length > budget) { cut[layer] += 1; continue; }
     lines.push(line);
     used += line.length;
@@ -230,7 +365,7 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
     if (layer === 'ops') opsChars += line.length;
     if (layer === 'event') pins += 1;
   }
-  if (!lines.length && !expired.length) return '';
+  if (!special.length && !lines.length && !expired.length) return '';
 
   // 挤出去几条要说出来（按层分）：静默丢弃会让「本子全在这儿」变成假的。
   const cutTotal = cut.persona + cut.ops + cut.life + cut.event;
@@ -242,6 +377,9 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
   ].filter(Boolean).join(' · ');
   const more = [];
   if (cutTotal > 0) more.push(`（还有 ${cutTotal} 条没摆出来：${detail}；翻册子看）`);
+  if (pendingCount > 0) {
+    more.push(`（另有 ${pendingCount} 条待核对，没确认前不算数；用 sea_review 看看）`);
+  }
   // 到期的那批：不删，收成一句短问话（最多三条，按到期时间从近到远）。
   // 问句是给我的提醒，不是给他的通知——什么时候问、怎么问，还是我自己决定。
   if (expired.length) {
@@ -259,5 +397,5 @@ export function memoText({ cwd, maxItems = 60, budget = 4900, env = process.env 
   if (opsChars > OPS_CAP) {
     more.push(`（操作层 ${opsChars} 字，过了 ${OPS_CAP} 的提醒线，该挪一条去生活）`);
   }
-  return [HEAD, ...lines, ...more, TAIL].join('\n');
+  return [HEAD, ...special, ...lines, ...more, TAIL].join('\n');
 }

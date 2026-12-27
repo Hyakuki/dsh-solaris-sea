@@ -14,7 +14,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import * as store from './store.js?v=3';
+import * as store from './store.js?v=11';
 
 const KINDS = new Set(['决定', '教训', '线头', '预测']);
 const MAX_LINE = 120;

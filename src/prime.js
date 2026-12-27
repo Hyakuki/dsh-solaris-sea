@@ -6,7 +6,7 @@
  *
  * 三条不做的原则（都是被现成那套教育出来的）：
  *   · **不刷屏**：默认 3 行，宁可少。
- *   · **不重复**：同一个片段一天只浮一次（记在 prime.json）。
+ *   · **不重复**：同一个片段七天内只浮一次（记在 prime.json），当天只是其中一档。
  *   · **不假装有把握**：只给日期 + 摘要 + 指针，不编细节、不加评价。
  *
  * 挑选是**按天轮换**的确定性抽样（同一天内稳定，第二天换一批），
@@ -18,7 +18,7 @@ import path from 'node:path';
 import os from 'node:os';
 // 用进废退：被想起来过的段落，下次更容易再浮上来（见 rehearse.js）。
 // 带 ?v=1 是因为宿主对同一 specifier 有模块缓存，改了依赖要换 URL 才生效。
-import * as rehearse from './rehearse.js?v=1';
+import * as rehearse from './rehearse.js?v=2';
 
 function seaRoot(env) {
   return env?.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -84,14 +84,26 @@ function loadAllEpisodes(env) {
  * 半衰期大约一个半月：45 天前的段落只剩一半分量，90 天前只剩三分之一。
  * 注意**只是不再浮上来**，索引里的原始重量一个字都没改——想找还是找得到。
  *
- * 另一头是「用进废退」：被检索命中过的段落乘一个正反馈（最多 ×2，见 rehearse.js）。
+ * 另一头是「反馈与牢固度」：被确认有用才加固，记错降权，被动搜到不直接加分（见 rehearse.js）。
  * 两股力气方向相反——旧的往下沉，常被想起的往上抬——合起来才像「记忆」。
  */
 function effectiveWeight(ep, now = Date.now(), cwd = '', env = process.env) {
-  const ageDays = Math.max(0, (now - (ep.endTs ?? ep.startTs ?? now)) / 86400000);
-  const fossil = (ep.weight ?? 0) / (1 + ageDays / 45);
-  return fossil * rehearse.boostOf(cwd, ep, env);
+  // 0.11.0：幂律衰减 + 牢固度 S（有效想起才变牢）+ 反馈系数。被动搜到不再直接加权。
+  return rehearse.effectiveWeightOf(cwd, ep, now, env);
 }
+
+/**
+ * 2026-12-06 加的三个判断（用户同意），都是为了让浮上来的东西**更像回想、不像工作日志**：
+ *
+ *   ① WORKISH —— 我这边的活（装插件、改脚本、推 GitHub、跑体检）往后排。
+ *      不是不许浮，是我扫一眼就过去的正好是这一类；摆出来等于占着三行。
+ *   ② counts —— 浮过太多次说明它一直没勾住我。每次浮出 +1，排得越来越后。
+ *      这里用的是「浮过几次」近似「有没有被接住」——**检测不到我有没有接**，
+ *      所以只能赌「浮了三回都没让我记得的，多半不该再浮」。
+ *   ③ lastShown —— 同一条七天内不重复。原先只挡当天，第二天又原样浮回来。
+ */
+const WORKISH = /插件|脚本|GitHub|代码|部署|安装|重装|编译|索引|重构|门控|eval|commit|push|版本号|体检|回滚/;
+const RECENT_DAYS = 7;
 
 /**
  * 生成这一轮要浮上来的那几行。
@@ -107,6 +119,8 @@ export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55,
   const today = dayKey();
   const stateFile = path.join(seaRoot(env), 'prime.json');
   const state = readJson(stateFile, { day: today, shown: [] });
+  if (!state.counts || typeof state.counts !== 'object') state.counts = {};
+  if (!state.lastShown || typeof state.lastShown !== 'object') state.lastShown = {};
   if (state.day !== today) { state.day = today; state.shown = []; }
 
   // 调试用：`text()` 到底有没有被调到、拿到了几行。
@@ -141,31 +155,71 @@ export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55,
     for (const g of bigrams(ep.head)) if (recentGrams.has(g)) hit += 1;
     return hit;
   };
-  // 日期种子保证同一天稳定；affinity 最多把排序提前 0.45，压不过「重量」那条线。
-  const score = (ep) => hash(`${today}|${ep.ws}#${ep.id}`) - Math.min(0.45, affinity(ep) * 0.05);
 
-  const eligible = (minW) => all
+  // 七天内浮过的先跳过（除非池子见底，见下面两级放宽）。
+  const shownRecently = (ep) => {
+    const d = state.lastShown[`${ep.ws}#${ep.id}`];
+    if (!d) return false;
+    const t = Date.parse(`${d}T00:00:00`);
+    return Number.isFinite(t) && now - t < RECENT_DAYS * 86400000;
+  };
+
+  // 日期种子保证同一天稳定；affinity 最多把排序提前 0.45；活往后压 0.5；
+  // 浮过几回就往后再推（每次 0.15，最多 0.6）。
+  const score = (ep) => {
+    const key = `${ep.ws}#${ep.id}`;
+    const g = rehearse.growthOf(cwd, ep, env);
+    const shown = Math.max(Number(g.primeShown) || 0, state.counts[key] ?? 0);
+    const useful = Number(g.useful) || 0;
+    const wrong = Number(g.wrong) || 0;
+    // 浮过但一直没人接（没被确认有用）→ 往后压；被明确说记错过的压得更狠。
+    const ignored = Math.max(0, shown - useful * 2);
+    const overused = Math.min(1.0, ignored * 0.18 + wrong * 0.25);
+    const work = WORKISH.test(String(ep.head ?? '')) ? 0.5 : 0;
+    // 他没在这段里开口的（纯我干活、纯工具输出），再往后压一点。
+    const noHim = (ep.voices?.he ?? 0) === 0 ? 0.3 : 0;
+    return hash(`${today}|${key}`) - Math.min(0.45, affinity(ep) * 0.05) + work + noHim + overused;
+  };
+
+  const eligible = (minW, ignoreRecent = false) => all
     .filter((ep) => effectiveWeight(ep, now, cwd, env) >= minW)
     .filter((ep) => !seen.has(`${ep.ws}#${ep.id}`))
+    .filter((ep) => ignoreRecent || !shownRecently(ep))
     // 按「日期种子 + 片段身份」排序：同一天稳定，第二天换一批；沾话题的提前
     .sort((a, b) => score(a) - score(b));
 
   let pool = eligible(minWeight);
   // 一天里浮着浮着会浮完（实测：正常玩一上午就能把够重的段全浮一遍）。
-  // 浮完不能就不出声了——**先放宽门槛，再不行就把「今天已浮」重置**。
+  // 浮完不能就不出声了——**先放宽门槛，再不行就把「今天已浮」和七天限制一起放开**。
   // 宁可重浮一条旧的，也不要忽然安静下来。
   if (pool.length === 0) pool = eligible(Math.max(0.3, minWeight - 0.2));
-  if (pool.length === 0) { state.shown = []; seen.clear(); pool = eligible(0.4); }
+  if (pool.length === 0) { state.shown = []; seen.clear(); pool = eligible(0.4, true); }
 
   const picked = pool.slice(0, limit);
   if (picked.length === 0) return '';
 
-  state.shown.push(...picked.map((ep) => `${ep.ws}#${ep.id}`));
+  for (const ep of picked) {
+    const key = `${ep.ws}#${ep.id}`;
+    state.shown.push(key);
+    state.counts[key] = (state.counts[key] ?? 0) + 1;
+    state.lastShown[key] = today;
+  }
   if (state.shown.length > 200) state.shown = state.shown.slice(-100);
+  // counts 别无限长：留最近 600 个键，够用又不撑爆文件。
+  const keys = Object.keys(state.lastShown);
+  if (keys.length > 1200) {
+    for (const k of keys) { delete state.lastShown[k]; delete state.counts[k]; }
+    for (const ep of picked) {
+      const key = `${ep.ws}#${ep.id}`;
+      state.counts[key] = 1;
+      state.lastShown[key] = today;
+    }
+  }
   try {
     fs.mkdirSync(seaRoot(env), { recursive: true });
     fs.writeFileSync(stateFile, JSON.stringify(state), 'utf8');
   } catch { /* 写不进去就下次再浮同一批，不至于报错 */ }
+  try { rehearse.recordPrimeShown(cwd, picked, env); } catch { /* 记不上也不影响浮出来 */ }
 
   // 只给日期 + 一句话。
   // 以前还带「（当时在说：…）」，但那是**另一条消息**的首句，
