@@ -1,6 +1,6 @@
 {
   "name": "dsh-solaris-sea",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "索拉里斯之海：自己的记忆。把会话日志切成片段、写厚索引、存原话指针；能想起来、能取证、能特意记。",
   "keywords": [
     "dsh",
@@ -32,6 +32,7 @@
     "node": ">=22"
   },
   "scripts": {
+    "test": "node --test test/core.test.mjs",
     "scan": "node bin/scan.mjs",
     "doctor": "node bin/doctor.mjs",
     "feedback": "node bin/feedback.mjs",

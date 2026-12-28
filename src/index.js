@@ -122,12 +122,14 @@ export function buildTools(defineTool) {
         + 'useful：这段真有用/被确认（加权、更牢、忘得慢）；'
         + 'wrong：记错了或已经失效（降权、稳定性减半）；'
         + 'irrelevant：不相关（轻降权）。'
-        + '只在真的用过/发现不对时给，别把每次搜到都当有用。',
+        + '只在真的用过/发现不对时给，别把每次搜到都当有用。'
+        + '「想留住」可独立用 retention 设置，只减慢淡忘，不代表有用或正确。',
       parameters: {
         sid: { type: 'string', description: '会话 id（sea_recall 指针里有）' },
         from: { type: 'number', description: '片段起始 seq' },
         to: { type: 'number', description: '片段结束 seq' },
-        signal: { type: 'string', description: 'useful 有用 / wrong 记错或失效 / irrelevant 不相关' },
+        signal: { type: 'string', description: 'useful 有用 / wrong 记错或失效 / irrelevant 不相关；设置 retention 时省略' },
+        retention: { type: 'string', description: '想留住：normal 不加重（撤回）/ longer 想多留一阵 / longest 想留很久；不与 signal 同用' },
         note: { type: 'string', description: '可选：为什么这么反馈（只记进反馈流水）' },
         cwd: { type: 'string', description: WORKDIR_HINT },
       },
@@ -135,6 +137,12 @@ export function buildTools(defineTool) {
       timeoutMs: 10_000,
       async execute(args) {
         const rehearse = await hot('./rehearse.js');
+        if (args.retention !== undefined) {
+          if (args.signal !== undefined) return { text: '想留住和反馈请分开设置。' };
+          const r = rehearse.setRetention(pickCwd(args), args, args.retention);
+          return { text: r ? `想留住：${rehearse.RETENTION_LABELS[r.level]}`
+            : '没记上：请检查 retention 档位及 sid/from/to 是否匹配现有片段。' };
+        }
         const r = rehearse.feedback(
           pickCwd(args),
           { sid: args.sid, from: args.from, to: args.to },
@@ -533,6 +541,7 @@ function attachPriming(ctx, mods, disposers) {
   const mounted = new WeakSet();
   const pending = new Set();
   const latestText = new Map(); // sid → 他刚说的话（给分寸条目做话题命中）
+  let anonSeq = 0;
 
   const tryMount = (agent) => {
     if (!agent || typeof agent !== 'object' || mounted.has(agent)) return false;
@@ -545,6 +554,8 @@ function attachPriming(ctx, mods, disposers) {
       agent.session?.header?.sessionId ??
       agent.session?.header?.sid ??
       '';
+    // 会话 id 缺失时也给一个本次进程内稳定的键：prime 的快照缓存不能共用错人。
+    const primeSessionKey = sid || `anon-${++anonSeq}`;
     const cwd = agent.session?.header?.cwd;
     if (cwd) noteCwd(cwd);
     // 先抓「他刚说的话」——不管 mood 插件在不在，分寸条目都要靠它判断话题。
@@ -574,7 +585,7 @@ function attachPriming(ctx, mods, disposers) {
           name: 'solaris-sea-prime',
           order: 40,
           text: () => {
-            try { return prime.buildPrimeText({ cwd }) || ''; } catch { return ''; }
+            try { return prime.buildPrimeText({ cwd, sessionKey: primeSessionKey }) || ''; } catch { return ''; }
           },
         });
         if (typeof off === 'function') disposers.push(off);
@@ -590,8 +601,8 @@ function attachPriming(ctx, mods, disposers) {
         });
         if (typeof off === 'function') disposers.push(off);
       }
-      // ②′ 折叠守则：billion-context 插的 `[context management]` 不是用户说的话。
-      //     宿主不再自己压 → compaction/* 事件可能永远不来，只能靠看见封条来认。
+      // ②′ 折叠守则：压缩工具插入的摘要/折叠卡片不是用户说的话。
+      //     接管式压缩可能不触发宿主 compaction/* 事件，只能靠看见卡片来认。
       if (lost?.foldRuleText) {
         const off = sp.context({
           name: 'solaris-sea-fold-rule',

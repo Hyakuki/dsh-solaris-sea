@@ -61,7 +61,8 @@ function save(cwd, env, data) {
   try {
     const keys = Object.keys(data);
     if (keys.length > MAX_KEYS) {
-      const stamp = (e) => Math.max(Number(e?.lastUseful) || 0, Number(e?.lastHit) || 0, Number(e?.lastReplay) || 0);
+      const stamp = (e) => e?.retention === 'longer' || e?.retention === 'longest' ? Infinity
+        : Math.max(Number(e?.lastUseful) || 0, Number(e?.lastHit) || 0, Number(e?.lastReplay) || 0);
       keys.sort((a, b) => stamp(data[a]) - stamp(data[b]));
       for (const k of keys.slice(0, keys.length - MAX_KEYS)) delete data[k];
     }
@@ -195,12 +196,40 @@ export function refreshTsOf(cwd, ep, env = process.env) {
   return ep.endTs ?? ep.startTs ?? 0;
 }
 
+export const RETENTION_LABELS = Object.freeze({ normal: '不加重', longer: '想多留一阵', longest: '想留很久' });
+const RETENTION_FACTORS = Object.freeze({ normal: 1, longer: 2, longest: 4 });
+
+/** 独立于反馈：不刷新年龄、不改原始稳定性或反馈次数，可随时撤回。 */
+export function setRetention(cwd, ep, level, env = process.env) {
+  if (!cwd || !Object.hasOwn(RETENTION_FACTORS, level) || !Number.isSafeInteger(ep?.from)
+      || !Number.isSafeInteger(ep?.to) || ep.from < 0 || ep.to < ep.from) return null;
+  const key = keyOf(ep);
+  if (!key) return null;
+  try {
+    if (!store.loadIndex(cwd, env).some((row) => keyOf(row) === key)) return null;
+    const data = load(cwd, env);
+    const existing = waitEntry(data, key);
+    if (level === 'normal' && !existing?.retention) return { key, level };
+    const next = { ...existing };
+    if (level === 'normal') delete next.retention;
+    else next.retention = level;
+    const updated = { ...data };
+    if (Object.keys(next).length) updated[key] = next;
+    else delete updated[key];
+    return save(cwd, env, updated) ? { key, level } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 记忆还「记得住」多少（0~1）：幂律衰减。 */
 export function retrievabilityOf(cwd, ep, now = Date.now(), env = process.env) {
   if (!ep) return 1;
   const ref = refreshTsOf(cwd, ep, env) || now;
   const ageDays = Math.max(0, (now - ref) / 86400000);
-  const H = 45 * stabilityOf(cwd, ep, env);
+  const level = growthOf(cwd, ep, env).retention;
+  const factor = Object.hasOwn(RETENTION_FACTORS, level) ? RETENTION_FACTORS[level] : 1;
+  const H = 45 * stabilityOf(cwd, ep, env) * factor;
   return Math.pow(1 + ageDays / Math.max(1, H / 3), -0.5);
 }
 

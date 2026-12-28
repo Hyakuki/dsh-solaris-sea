@@ -2,7 +2,7 @@
 /**
  * bin/feedback.mjs — 记忆反馈的终端入口（0.11.0 新陈代谢）。
  *
- *   node bin/feedback.mjs <sid> <from> <to> useful|wrong|irrelevant [--note "..."] [--cwd <工作区>]
+ *   node bin/feedback.mjs <sid> <from> <to> useful|wrong|irrelevant|retain [normal|longer|longest] [--note "..."] [--cwd <工作区>]
  *   node bin/feedback.mjs status [--cwd <工作区>]
  *
  * sid 可以是完整 id，也可以是能唯一对上的前缀。
@@ -47,7 +47,7 @@ if (cmd === 'status') {
 }
 
 if (pos.length < 4) {
-  console.log('用法：node bin/feedback.mjs <sid> <from> <to> useful|wrong|irrelevant [--note "..."] [--cwd <工作区>]');
+  console.log('用法：node bin/feedback.mjs <sid> <from> <to> useful|wrong|irrelevant|retain [normal|longer|longest] [--note "..."] [--cwd <工作区>]');
   console.log('      node bin/feedback.mjs status [--cwd <工作区>]');
   process.exit(1);
 }
@@ -68,6 +68,15 @@ try {
   }
 } catch { /* 索引读不到就按原 sid 记 */ }
 
+if (signal === 'retain') {
+  const r = rehearse.setRetention(cwd, { sid, from, to }, pos[4], env);
+  if (!r) {
+    console.error('没记上：请用 retain normal|longer|longest，并提供能对上索引的片段。');
+    process.exit(1);
+  }
+  console.log(`想留住：${rehearse.RETENTION_LABELS[r.level]}`);
+  process.exit(0);
+}
 const r = rehearse.feedback(cwd, { sid, from, to }, signal, opt.note || '', env);
 if (!r) {
   console.error('没记上：signal 只能是 useful / wrong / irrelevant，且 from/to 要能对上片段 key。');

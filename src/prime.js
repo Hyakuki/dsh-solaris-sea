@@ -11,14 +11,19 @@
  *
  * 挑选是**按天轮换**的确定性抽样（同一天内稳定，第二天换一批），
  * 不是每次随机——否则同一句话会在两轮之间跳来跳去，反而显得神经质。
+ *
+ * 2026-12-28：系统提示词每轮都变会把前缀缓存打断（尤其配合上下文压缩类插件）。
+ * 所以从宿主钩子调用时按「会话 + 日期」固定一份快照：同一天同一会话每次返回同一段；
+ * 手动 sea_prime 不给 sessionKey，仍然现场挑新的。
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 // 用进废退：被想起来过的段落，下次更容易再浮上来（见 rehearse.js）。
 // 带 ?v=1 是因为宿主对同一 specifier 有模块缓存，改了依赖要换 URL 才生效。
-import * as rehearse from './rehearse.js?v=2';
+import * as rehearse from './rehearse.js?v=3';
 
 function seaRoot(env) {
   return env?.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -60,11 +65,12 @@ function bigrams(s) {
   return out;
 }
 
-function loadAllEpisodes(env) {
+function loadAllEpisodes(env, onlyKey = null) {
   const root = seaRoot(env);
   if (!fs.existsSync(root)) return [];
   const all = [];
   for (const key of fs.readdirSync(root)) {
+    if (onlyKey && key !== onlyKey) continue;
     const file = path.join(root, key, 'index.jsonl');
     if (!fs.existsSync(file)) continue;
     for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
@@ -114,14 +120,25 @@ const RECENT_DAYS = 7;
  * @param {string} [opts.cwd] 只从这个工作区里浮（会话自己的工作区）。
  *   **不给就全部合并**——但合并会把 QQ / 代理那几路的卡片混进来，
  *   所以能拿到 cwd 的时候一定要传。
+ * @param {string} [opts.sessionKey] 会话标识。给了就启用「会话 + 日期」快照，
+ *   同一天同一会话固定返回同一段，避免每轮改写系统提示词前缀缓存。
  */
-export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55, cwd } = {}) {
+export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55, cwd, sessionKey = '' } = {}) {
   const today = dayKey();
   const stateFile = path.join(seaRoot(env), 'prime.json');
   const state = readJson(stateFile, { day: today, shown: [] });
   if (!state.counts || typeof state.counts !== 'object') state.counts = {};
   if (!state.lastShown || typeof state.lastShown !== 'object') state.lastShown = {};
-  if (state.day !== today) { state.day = today; state.shown = []; }
+  if (state.day !== today) { state.day = today; state.shown = []; state.snapshots = {}; }
+  else if (!state.snapshots || typeof state.snapshots !== 'object') state.snapshots = {};
+
+  // 同一天同一会话复用首次生成的那段：系统提示词前缀稳定，缓存才不会被反复打断。
+  const snapKey = sessionKey
+    ? `${crypto.createHash('sha1').update(String(sessionKey)).digest('hex').slice(0, 16)}#${today}`
+    : '';
+  if (snapKey && typeof state.snapshots[snapKey]?.text === 'string') {
+    return state.snapshots[snapKey].text;
+  }
 
   // 调试用：`text()` 到底有没有被调到、拿到了几行。
   // 只写一次（一个进程一次），免得每轮都往磁盘上蹭。
@@ -138,7 +155,7 @@ export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55,
   // 只在会话自己的工作区里挑；拿不到 cwd（或那个工作区还没建索引）才退回全部。
   const onlyKey = cwd ? String(cwd).replace(/[:]/g, '').replace(/[\\/]/g, '-') : null;
   const now = Date.now()
-  const all = loadAllEpisodes(env).filter((ep) => (onlyKey ? ep.ws === onlyKey : true));
+  const all = loadAllEpisodes(env, onlyKey).filter((ep) => (onlyKey ? ep.ws === onlyKey : true));
 
   // 2026-11-18：让「忽然浮起来」沾一点**当前话题**。
   // 注入点拿不到这轮用户说了什么（`text()` 是同步的、在拼 prompt 之前被调用），
@@ -215,17 +232,25 @@ export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55,
       state.lastShown[key] = today;
     }
   }
-  try {
-    fs.mkdirSync(seaRoot(env), { recursive: true });
-    fs.writeFileSync(stateFile, JSON.stringify(state), 'utf8');
-  } catch { /* 写不进去就下次再浮同一批，不至于报错 */ }
-  try { rehearse.recordPrimeShown(cwd, picked, env); } catch { /* 记不上也不影响浮出来 */ }
-
   // 只给日期 + 一句话。
   // 以前还带「（当时在说：…）」，但那是**另一条消息**的首句，
   // 和摘要拼在一起会读成「一起看看视频吧（当时在说：好，帮我删下）」这种前后不搭的东西。
   // 少给一句，比给一句串味的强。
   const lines = picked.map((ep) => `· ${fmt(ep.startTs)} ${ep.head}`);
-  return ['【索拉里斯之海 · 忽然浮起来】', ...lines,
+  const text = ['【索拉里斯之海 · 忽然浮起来】', ...lines,
     '（要原话就顺着日期翻；想不起细节就说记不清，别拿像的凑。）'].join('\n');
+  if (snapKey) {
+    state.snapshots[snapKey] = { text, at: now };
+    const snaps = Object.keys(state.snapshots);
+    if (snaps.length > 80) {
+      snaps.sort((a, b) => (Number(state.snapshots[a]?.at) || 0) - (Number(state.snapshots[b]?.at) || 0));
+      for (const k of snaps.slice(0, snaps.length - 80)) delete state.snapshots[k];
+    }
+  }
+  try {
+    fs.mkdirSync(seaRoot(env), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify(state), 'utf8');
+  } catch { /* 写不进去就下次再浮同一批，不至于报错 */ }
+  try { rehearse.recordPrimeShown(cwd, picked, env); } catch { /* 记不上也不影响浮出来 */ }
+  return text;
 }
