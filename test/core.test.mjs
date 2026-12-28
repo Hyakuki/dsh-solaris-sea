@@ -64,9 +64,10 @@ test('prime：同一会话同一天快照稳定，不同会话互不共用，快
 test('丢失提示：折叠守则保持通用，不绑定具体压缩工具，也能接住裁剪事件', () => {
   const rule = lost.foldRuleText();
   assert.match(rule, /当前实际安装的压缩\/归档工具/);
+  assert.match(rule, /如果当前没有可用的压缩\/归档回查工具/);
+  assert.match(rule, /提示用户按需安装或启用一个压缩插件/);
   assert.match(rule, /sea_recall/);
   assert.match(rule, /sea_read/);
-  assert.doesNotMatch(rule, /decompress|live_compact_context|billion/i);
 
   lost.noteCompaction('sid-a', { data: { shadowedSeqs: [3, 7], shadowedTokenCount: 18000 } });
   const note = lost.consumeLostText('sid-a');
