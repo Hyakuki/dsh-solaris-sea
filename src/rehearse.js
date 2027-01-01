@@ -19,7 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import * as store from './store.js?v=11';
+import * as store from './store.js?v=12';
 
 const MAX_KEYS = 4000;
 const cache = new Map(); // file -> { mtimeMs, size, data }

@@ -19,7 +19,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { seaRoot, loadIndexAt, manualLatestRows, manualStatus } from '../src/store.js?v=11';
+import { seaRoot, loadIndexAt, manualLatestRows, manualStatus } from '../src/store.js?v=12';
 import { listAllSessions, readRange } from '../src/logs.js?v=9';
 import { fmtTime } from '../src/query.js?v=9';
 

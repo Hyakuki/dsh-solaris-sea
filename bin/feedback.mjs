@@ -8,7 +8,7 @@
  * sid 可以是完整 id，也可以是能唯一对上的前缀。
  */
 import process from 'node:process';
-import * as store from '../src/store.js?v=11';
+import * as store from '../src/store.js?v=12';
 import * as rehearse from '../src/rehearse.js?v=2';
 
 function parse(argv) {

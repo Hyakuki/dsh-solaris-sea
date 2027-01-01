@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { parseDue, parseAnniversary, extractDateFromText } from './dates.js';
+import { isManualForgotten } from './tombstone.js?v=1';
 
 export function seaRoot(env = process.env) {
   return env.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -191,9 +192,22 @@ export function manualFile(cwd, env = process.env) {
   return p(seaDir(cwd, env), 'manual.jsonl');
 }
 
+/** 跨工作区的全局手记：放在数据根下，和 refined-global.jsonl 同一层。 */
+export function globalManualFile(env = process.env) {
+  return p(seaRoot(env), 'manual-global.jsonl');
+}
+
+export function manualFileFor(cwd, scope = 'workspace', env = process.env) {
+  return scope === 'global' ? globalManualFile(env) : manualFile(cwd, env);
+}
+
 /** 原样读 manual.jsonl 的全部行（包含历史版本、待核对、已被取代的）。 */
 export function readManualRaw(cwd, env = process.env) {
   return readJsonl(manualFile(cwd, env));
+}
+
+export function readManualRawScope(cwd, scope = 'workspace', env = process.env) {
+  return readJsonl(manualFileFor(cwd, scope, env));
 }
 
 /** 同 key 只取最新一条（后写的同 at 覆盖先写的，用于追加状态补丁）。 */
@@ -215,12 +229,14 @@ export function manualStatus(r) {
 }
 
 /** 给某个 key 的最新一行打补丁：不改老行，追加一条同 at 的副本留痕。 */
-export function appendManualPatch(cwd, key, patch, env = process.env) {
-  const rows = readJsonl(manualFile(cwd, env)).filter((r) => r.key === key);
+export function appendManualPatch(cwd, key, patch, env = process.env, scope = 'workspace') {
+  const file = manualFileFor(cwd, scope, env);
+  const rows = readJsonl(file).filter((r) => r.key === key);
   if (!rows.length) return null;
   const latest = rows[rows.length - 1];
   const next = { ...latest, ...patch, metaAt: Date.now() };
-  appendJsonl(manualFile(cwd, env), next);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  appendJsonl(file, next);
   return next;
 }
 
@@ -280,17 +296,22 @@ function findConflictCandidates(existing, row) {
 export function rememberKey(
   cwd,
   { key, text, weight = 1, at = Date.now(), source = 'explicit', supersedes, evidence = 1,
-    layer, pinned, validUntil, kind, due, date, supersedesKey, kw, knownBy },
+    layer, pinned, validUntil, kind, due, date, supersedesKey, kw, knownBy, scope = 'workspace' },
   env,
 ) {
-  const file = manualFile(cwd, env);
+  if (!['workspace', 'global'].includes(scope)) throw new Error('scope 只能是 workspace 或 global');
+  if (scope === 'workspace' && !cwd) throw new Error('本工作区手记需要 cwd');
+  if (isManualForgotten(key, cwd, env)) {
+    throw new Error('这个 key 已经立了遗忘墓碑；要重记请先用 sea_forget restore 撤销墓碑');
+  }
+  const file = manualFileFor(cwd, scope, env);
   const src = SOURCES.includes(source) ? source : 'unknown';
   const allRows = readJsonl(file);
   const prior = allRows.filter((r) => r.key === key);
   let prevAt = supersedes;
   if (prevAt === undefined && prior.length) prevAt = prior[prior.length - 1].at;
 
-  const row = { key, text, weight, at, source: src, evidence };
+  const row = { key, text, weight, at, source: src, evidence, scope };
   if (layer) row.layer = layer;
   if (pinned) row.pinned = true;
   if (validUntil) row.validUntil = validUntil;
@@ -338,6 +359,7 @@ export function rememberKey(
     if (kept.length) row.kw = kept;
   }
 
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   // 显式取代某个旧 key：立刻生效并给旧 key 打补丁，不进待核对。
   if (supersedesKey && supersedesKey !== key) {
     row.supersedesKey = String(supersedesKey);
@@ -347,13 +369,15 @@ export function rememberKey(
       supersededByKey: key,
       supersededAt: at,
       supersededReason: '被新条目显式取代',
-    }, env);
+    }, env, scope);
     return row;
   }
 
   // 同 key 的正常更新走 supersedes，不判冲突；跨 key 且出现改口词才送待核对。
   if (!prior.length && k !== 'tact' && k !== 'anniversary') {
-    const active = manualLatestRows(allRows).filter((r) => manualStatus(r) === 'active');
+    const active = scope === 'global'
+      ? loadGlobalManual(env).filter((r) => r.status === 'active')
+      : loadManual(cwd, env).filter((r) => r.status === 'active');
     const hits = findConflictCandidates(active, row);
     if (hits.length) {
       row.pending = true;
@@ -367,17 +391,42 @@ export function rememberKey(
   return row;
 }
 
-export function loadManual(cwd, env) {
-  const rows = readJsonl(manualFile(cwd, env));
+function decorateManualRow(r, scope) {
+  return {
+    ...r,
+    source: SOURCES.includes(r.source) ? r.source : 'unknown',
+    status: manualStatus(r),
+    id: manualId(r.key),
+    origin: originOf(r),
+    external: Boolean(r.external || r.source === 'external'),
+    taint: Boolean(r.taint),
+    scope,
+  };
+}
+
+function latestDecorated(rows, scope) {
   return manualLatestRows(rows)
-    .map((r) => ({
-      ...r,
-      source: SOURCES.includes(r.source) ? r.source : 'unknown',
-      status: manualStatus(r),
-      id: manualId(r.key),
-      origin: originOf(r),
-      external: Boolean(r.external || r.source === 'external'),
-      taint: Boolean(r.taint),
-    }))
+    .map((r) => decorateManualRow(r, scope))
+    .sort((a, b) => b.at - a.at);
+}
+
+/** 只读全局层（不叠加任何工作区）。 */
+export function loadGlobalManual(env = process.env) {
+  return latestDecorated(readJsonl(globalManualFile(env)), 'global')
+    .filter((r) => !isManualForgotten(r.key, null, env));
+}
+
+/**
+ * 读取当前工作区可见的手记：全局层打底，本工作区同 key 覆盖全局。
+ * 已立墓碑的 key 在这里就被拦掉，后续注入/查询不会再看到。
+ */
+export function loadManual(cwd, env = process.env) {
+  if (!cwd) return loadGlobalManual(env);
+  const local = latestDecorated(readJsonl(manualFile(cwd, env)), 'workspace');
+  const global = latestDecorated(readJsonl(globalManualFile(env)), 'global');
+  const byKey = new Map(global.map((r) => [r.key, r]));
+  for (const r of local) byKey.set(r.key, r);
+  return [...byKey.values()]
+    .filter((r) => !isManualForgotten(r.key, cwd, env))
     .sort((a, b) => b.at - a.at);
 }

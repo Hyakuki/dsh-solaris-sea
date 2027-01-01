@@ -14,8 +14,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import * as store from './store.js?v=11';
+import * as store from './store.js?v=12';
 import * as thoughts from './thoughts.js?v=1';
+import { isEpisodeForgotten } from './tombstone.js?v=1';
 
 const MAX_NOTES = 200;
 const HEAD_CHARS = 60;
@@ -68,7 +69,12 @@ export function arrivalText({ env = process.env, cwd, sid } = {}) {
   // 会话 id 拿不到时退回「工作区 + 当天」：一天给一次，总比一声不吭好。
   if (!sid) sid = `${cwd}#${new Date().toISOString().slice(0, 10)}`;
   let eps;
-  try { eps = store.loadIndex(cwd, env); } catch { return ''; }
+  try {
+    const ws = store.workspaceKey(cwd);
+    eps = store.loadIndex(cwd, env)
+      .map((ep) => ({ ...ep, ws }))
+      .filter((ep) => !isEpisodeForgotten(ep, env));
+  } catch { return ''; }
   if (!Array.isArray(eps) || !eps.length) return '';
 
   const done = loadArrived(cwd, env);
@@ -93,7 +99,11 @@ export function arrivalText({ env = process.env, cwd, sid } = {}) {
   // 顺手带一条我自己写的「线头 / 教训」——只在这里占字数，
   // 每轮注入不再多一块（thoughts 的成本就压到「每个会话一次」）。
   try {
-    const t = thoughts.latestThoughts(cwd, 1, env)[0];
+    const ws = store.workspaceKey(cwd);
+    const t = thoughts.latestThoughts(cwd, 5, env).find((item) => {
+      if (!item.sid) return true;
+      return !isEpisodeForgotten({ sid: item.sid, ws }, env);
+    });
     if (t) lines.push(`· 最近在想（${t.kind || '线头'}）：${clip(t.text, 50)}`);
   } catch { /* 没有就不给 */ }
   lines.push('（要接着说就顺着这两条翻；细节用 sea_read，指回原文）');

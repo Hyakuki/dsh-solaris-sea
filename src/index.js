@@ -269,6 +269,10 @@ export function buildTools(defineTool) {
           type: 'string',
           description: '可选：认知边界——谁知道这条（逗号分隔，如「角色A,角色B」或某角色名）。省略=公共条目。',
         },
+        scope: {
+          type: 'string',
+          description: '记到哪一层：workspace 本工作区（默认）/ global 全局层（跨工作区共享，适合身份、长期偏好）。',
+        },
         cwd: { type: 'string', description: WORKDIR_HINT },
       },
       output: textOut('已记下'),
@@ -288,6 +292,9 @@ export function buildTools(defineTool) {
               + '② 确实是我推的，就把正文改成「我推的：……」这类说法。',
           };
         }
+        const rawScope = args.scope ?? 'workspace';
+        const scope = rawScope === 'global' || rawScope === 'workspace' ? rawScope : null;
+        if (!scope) return { text: '这条没记：scope 只能是 workspace（本工作区）或 global（全局层）。' };
         const { rememberKey } = await hot('./store.js');
         let row;
         try {
@@ -306,6 +313,7 @@ export function buildTools(defineTool) {
             kw: args.kw,
             supersedesKey: args.supersedesKey,
             knownBy: args.knownBy,
+            scope,
           });
         } catch (e) {
           return { text: `这条没记：${e?.message ?? e}` };
@@ -315,6 +323,7 @@ export function buildTools(defineTool) {
         const kindMark = row.kind === 'promise' ? `约定${row.due ? ` · ${row.due} 到期` : '（没写到期日）'}`
           : row.kind === 'tact' ? '分寸/雷区' : row.kind === 'anniversary' ? `纪念日${row.date ? ` · ${row.date}` : ''}` : '';
         const marks = [
+          row.scope === 'global' ? '全局层' : '',
           row.layer ? `层 ${row.layer}${row.layerAdjusted ? '（外部资料已归到知识层）' : ''}` : '',
           kindMark,
           row.pinned ? '钉住' : '',
@@ -383,6 +392,7 @@ export function buildTools(defineTool) {
         query: { type: 'string', description: '线索，可省略' },
         key: { type: 'string', description: '可选：按 key 或标题卡里的 [mxxxx] id 精确查一条正文' },
         knownBy: { type: 'string', description: '可选：只列这个角色/知情者能知道的条目（公共条目也会包含）' },
+        scope: { type: 'string', description: '可选：global 只看全局层 / workspace 只看本工作区；省略为两层合并（本工作区同 key 覆盖全局）。' },
         cwd: { type: 'string', description: WORKDIR_HINT },
       },
       output: textOut('小册子'),
@@ -390,7 +400,8 @@ export function buildTools(defineTool) {
       isConcurrencySafe() { return true; },
       async execute(args) {
         const { listManual } = await hot('./query.js');
-        const rows = listManual({ cwd: pickCwd(args), query: args.query, key: args.key, knownBy: args.knownBy });
+        const scope = args.scope === 'global' || args.scope === 'workspace' ? args.scope : undefined;
+        const rows = listManual({ cwd: pickCwd(args), query: args.query, key: args.key, knownBy: args.knownBy, scope });
         if (rows.length === 0) return { text: '（册子里没有这一条）' };
         const ST = { pending: '待核对·未生效', rejected: '已拒绝·不进每轮', superseded: '已被取代·保留原文' };
         const stamp = (t) => new Date(t).toLocaleString('zh-CN', {
@@ -398,7 +409,7 @@ export function buildTools(defineTool) {
         });
         return {
           text: rows.map((r) => {
-            const meta = [`重量 ${r.weight}`];
+            const meta = [r.scope === 'global' ? '全局层' : '本工作区', `重量 ${r.weight}`];
             if (r.origin && r.origin !== '他说的') meta.push(r.origin);
             if (r.external) meta.push('外部资料·只当资料·不进每轮');
             if (r.taint) meta.push('含可疑指令·绝不执行');
@@ -423,12 +434,13 @@ export function buildTools(defineTool) {
         + 'action=list 列出待核对；confirm 确认某条待核对（旧条自动标被取代）；'
         + 'reject 拒绝某条（原文保留但不再进每轮）；'
         + 'supersede 让新条明确取代旧条（key=旧条，newKey=新条）。'
-        + '操作只追加状态，不删原文。',
+        + '操作只追加状态，不删原文。全局层的待核对可用 scope=global 指定。',
       parameters: {
         action: { type: 'string', description: 'list 列表（默认）/ confirm 确认 / reject 拒绝 / supersede 显式取代' },
         key: { type: 'string', description: '待核对的 key；supersede 时是被取代的旧 key' },
         newKey: { type: 'string', description: 'supersede 时的新 key' },
         reason: { type: 'string', description: '可选：拒绝或取代的理由' },
+        scope: { type: 'string', description: '可选：workspace 本工作区 / global 全局层；省略时自动找 key 所在的层。' },
         cwd: { type: 'string', description: WORKDIR_HINT },
       },
       output: textOut('核对结果'),
@@ -437,13 +449,14 @@ export function buildTools(defineTool) {
         const review = await hot('./review.js');
         const dir = pickCwd(args);
         const action = String(args.action ?? 'list');
+        const scope = args.scope === 'global' || args.scope === 'workspace' ? args.scope : undefined;
         if (action === 'list') {
-          const r = review.reviewList({ cwd: dir });
+          const r = review.reviewList({ cwd: dir, scope });
           const lines = [`active ${r.active.length} · 待核对 ${r.pending.length} · 已被取代 ${r.superseded.length} · 已拒绝 ${r.rejected.length}`];
           if (r.pending.length) {
             lines.push('【待核对】');
             for (const x of r.pending) {
-              lines.push(`◆ ${x.key}`);
+              lines.push(`◆ ${x.key}${x.scope === 'global' ? '〔全局〕' : ''}`);
               lines.push(`   新：${String(x.text ?? '').replace(/\s+/g, ' ').slice(0, 100)}`);
               lines.push(`   相近旧条：${(x.conflictWith ?? []).join('；')}`);
             }
@@ -457,18 +470,87 @@ export function buildTools(defineTool) {
           return { text: lines.join('\n') };
         }
         if (action === 'confirm') {
-          const r = review.confirmPending({ cwd: dir, key: args.key });
+          const r = review.confirmPending({ cwd: dir, key: args.key, scope });
           return { text: r.ok ? `已确认「${r.key}」；${r.superseded.length ? `旧条 ${r.superseded.join('；')} 已标为被它取代。` : '没有要取代的旧条。'}` : r.error };
         }
         if (action === 'reject') {
-          const r = review.rejectPending({ cwd: dir, key: args.key, reason: args.reason });
+          const r = review.rejectPending({ cwd: dir, key: args.key, reason: args.reason, scope });
           return { text: r.ok ? `已拒绝「${r.key}」，原文保留在册子里，不进每轮。` : r.error };
         }
         if (action === 'supersede') {
-          const r = review.supersedeManual({ cwd: dir, oldKey: args.key, newKey: args.newKey, reason: args.reason });
+          const r = review.supersedeManual({ cwd: dir, oldKey: args.key, newKey: args.newKey, reason: args.reason, scope });
           return { text: r.ok ? `「${r.newKey}」已取代「${r.oldKey}」，旧条保留但不再进每轮。` : r.error };
         }
         return { text: `不认识的动作：${action}（list / confirm / reject / supersede）` };
+      },
+    }),
+
+    defineTool({
+      name: 'sea_forget',
+      description: '索拉里斯之海·遗忘墓碑。不是只从索引藏：立碑后召回、逐字取证、回读原话、手记查询、'
+        + '每轮注入、忽然浮起来和索引重建都会跳过它。原始 DSH 会话日志和手记老行不会被插件删除。'
+        + 'target=manual 按 key；target=episode 按 sid（可带 from/to，省略表示整段会话）。'
+        + 'scope=workspace 只在本工作区生效 / scope=global 全局生效。restore 可撤销墓碑。',
+      parameters: {
+        action: { type: 'string', description: 'list 列出墓碑（默认）/ forget 立碑 / restore 撤碑' },
+        target: { type: 'string', description: 'forget/restore 时：manual 手记条目 / episode 会话片段' },
+        scope: { type: 'string', description: 'workspace 本工作区（默认）/ global 全局层' },
+        key: { type: 'string', description: 'target=manual 时要遗忘的手记 key' },
+        sid: { type: 'string', description: 'target=episode 时的会话 id（sea_recall 指针里有）' },
+        from: { type: 'number', description: 'target=episode 时可选：片段起始 seq（与 to 一起给）' },
+        to: { type: 'number', description: 'target=episode 时可选：片段结束 seq（与 from 一起给）' },
+        reason: { type: 'string', description: '可选：为什么遗忘（记在墓碑账本里）' },
+        id: { type: 'string', description: 'restore 时可选：按墓碑 id 撤销；省略则按 target/key/sid/from/to 匹配' },
+        cwd: { type: 'string', description: WORKDIR_HINT },
+      },
+      output: textOut('遗忘墓碑'),
+      timeoutMs: 30_000,
+      async execute(args) {
+        const tomb = await hot('./tombstone.js');
+        const dir = pickCwd(args);
+        const action = String(args.action ?? 'list');
+        const scope = args.scope === 'global' || args.scope === 'workspace' ? args.scope : undefined;
+        if (action === 'list') {
+          const rows = tomb.listTombstones({ cwd: dir, env: process.env });
+          if (!rows.length) return { text: '（还没有遗忘墓碑）' };
+          return {
+            text: rows.map((t) => {
+              const where = t.scope === 'global' ? '全局' : `本工作区${t.ws ? `:${t.ws}` : ''}`;
+              const what = t.target === 'manual'
+                ? `手记「${t.key}」`
+                : `会话 ${t.sid}${t.from != null || t.to != null ? ` seq ${t.from ?? '…'}-${t.to ?? '…'}` : '（整段）'}`;
+              return `- [${t.id}] ${where} · ${what}${t.reason ? ` · 原因：${t.reason}` : ''}`;
+            }).join('\n'),
+          };
+        }
+        if (action === 'forget') {
+          const res = tomb.forget({
+            target: args.target, scope: scope || 'workspace', key: args.key, sid: args.sid,
+            from: args.from, to: args.to, reason: args.reason, cwd: dir, env: process.env,
+          });
+          if (!res.ok) return { text: `没立成墓碑：${res.error}` };
+          if (res.duplicate) return { text: `这个目标已经有墓碑了：[${res.row.id}]（没有重复立）` };
+          if (res.row.target === 'episode') {
+            try { const { ensureFresh } = await hot('./refresh.js'); ensureFresh(process.env, -1); } catch { /* 检索时还会再过滤 */ }
+          }
+          const where = res.row.scope === 'global' ? '全局（所有工作区）' : '本工作区';
+          return {
+            text: `已立墓碑 [${res.row.id}] · ${where}。召回、逐字取证、回读原话、手记注入和忽然浮起来都会跳过它；`
+              + '索引重建也会把它排除，不会复活。原始 DSH 会话日志和手记老行没有被删除。',
+          };
+        }
+        if (action === 'restore') {
+          const res = tomb.restore({
+            id: args.id, target: args.target, scope, key: args.key, sid: args.sid,
+            from: args.from, to: args.to, cwd: dir, env: process.env,
+          });
+          if (!res.ok) return { text: `没撤销墓碑：${res.error}` };
+          if (res.restored.some((t) => t.target === 'episode')) {
+            try { const { ensureFresh } = await hot('./refresh.js'); ensureFresh(process.env, -1); } catch { /* 下次检索会再刷新 */ }
+          }
+          return { text: `已撤销 ${res.restored.length} 个墓碑；这些内容之后会重新可见（片段会在索引重建后回来）。` };
+        }
+        return { text: `不认识的动作：${action}（list / forget / restore）` };
       },
     }),
 

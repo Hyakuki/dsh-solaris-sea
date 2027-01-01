@@ -18,17 +18,21 @@
  */
 import fs from 'node:fs';
 import { listAllSessions, listSessions, readSessionMessages } from './logs.js?v=3';
-import { loadIndex, loadIndexAt, loadTopics, loadTopicsAt, loadManual, listWorkspaces } from './store.js?v=11';
-import { ensureFresh } from './refresh.js?v=6';
+import { loadIndex, loadIndexAt, loadTopics, loadTopicsAt, loadManual, listWorkspaces, workspaceKey } from './store.js?v=12';
+import { ensureFresh } from './refresh.js?v=7';
 import * as rehearse from './rehearse.js?v=2';
+import { isEpisodeForgotten, isMessageForgotten } from './tombstone.js?v=1';
 
 /** 会话来源：给了 cwd 就只看那个工作区，否则全都要（插件里 cwd 常常是空的）。 */
 function sessionsFor(cwd, env) {
   if (cwd) {
     const rows = listSessions(cwd, env);
-    if (rows.length) return rows;
+    if (rows.length) return rows.map((s) => ({ ...s, ws: workspaceKey(cwd) }));
   }
-  return listAllSessions(env);
+  return listAllSessions(env).map((s) => ({
+    ...s,
+    ws: String(s.workspace ?? '').replace(/^--/, '').replace(/--$/, ''),
+  }));
 }
 
 const norm = (s) => String(s || '')
@@ -175,7 +179,10 @@ function resolveIndex(cwd, env) {
   let index = [];
   const topicsList = [];
   if (cwd) {
-    index = loadIndex(cwd, env);
+    const ws = workspaceKey(cwd);
+    index = loadIndex(cwd, env)
+      .map((ep) => ({ ...ep, ws }))
+      .filter((ep) => !isEpisodeForgotten(ep, env));
     if (index.length) {
       topicsList.push(loadTopics(cwd, env));
       return { index, topicsList };
@@ -183,7 +190,9 @@ function resolveIndex(cwd, env) {
     index = [];
   }
   for (const key of listWorkspaces(env)) {
-    const rows = loadIndexAt(key, env).map((ep) => ({ ...ep, ws: key }));
+    const rows = loadIndexAt(key, env)
+      .map((ep) => ({ ...ep, ws: key }))
+      .filter((ep) => !isEpisodeForgotten(ep, env));
     if (rows.length === 0) continue;
     index.push(...rows);
     topicsList.push(loadTopicsAt(key, env));
@@ -503,6 +512,7 @@ export function traceSentence({ cwd, query, limit = 10 }, env) {
   const hits = [];
   for (const s of sessionsFor(cwd, env)) {
     for (const msg of readSessionMessages(s)) {
+      if (isMessageForgotten({ sid: s.sid, seq: msg.seq, ws: s.ws }, env)) continue;
       if (!norm(msg.text).includes(target)) continue;
       hits.push({
         sid: s.sid,
@@ -556,13 +566,23 @@ export function readOriginal({ cwd, sid, from, to, limit = 60, seq, quote }, env
   const got = resolveSid(cwd, sid, env);
   if (got.error) return { ok: false, reason: got.error, msgs: [], pointerBroken: true };
   const session = got.session;
-  const full = readSessionMessages(session).filter((m) => m.seq >= from && m.seq <= to);
-  if (!full.length) {
+  const rawFull = readSessionMessages(session).filter((m) => m.seq >= from && m.seq <= to);
+  if (!rawFull.length) {
     return {
       ok: false,
       reason: `指针失效：seq ${from}-${to} 这个区间里读不到原话——日志可能已被压缩、改写或迁移。`,
       msgs: [],
       pointerBroken: true,
+    };
+  }
+  const full = rawFull.filter((m) => !isMessageForgotten({ sid: session.sid, seq: m.seq, ws: session.ws }, env));
+  if (!full.length) {
+    return {
+      ok: false,
+      reason: '这段已经被遗忘墓碑盖住，不能顺着指针读回来（原文日志本身没有被插件删除）。',
+      msgs: [],
+      pointerBroken: false,
+      forgotten: true,
     };
   }
   const warnings = [];
@@ -584,13 +604,23 @@ export function readOriginal({ cwd, sid, from, to, limit = 60, seq, quote }, env
   let picked = full;
   if (seq !== undefined && seq !== null && String(seq).trim() !== '') {
     const want = Number(seq);
-    picked = picked.filter((m) => m.seq === want);
-    if (!picked.length) {
+    const rawPicked = rawFull.filter((m) => m.seq === want);
+    if (!rawPicked.length) {
       return {
         ok: false,
         reason: `指针失效：seq ${seq} 不在 ${from}-${to} 这段里（日志可能被压缩或改写）。`,
         msgs: [],
         pointerBroken: true,
+      };
+    }
+    picked = full.filter((m) => m.seq === want);
+    if (!picked.length) {
+      return {
+        ok: false,
+        reason: '这条原话已经被遗忘墓碑盖住，不能顺着指针读回来（原文日志本身没有被插件删除）。',
+        msgs: [],
+        pointerBroken: false,
+        forgotten: true,
       };
     }
   }
@@ -622,9 +652,10 @@ export function readOriginal({ cwd, sid, from, to, limit = 60, seq, quote }, env
   };
 }
 
-/** 读特意记的那本。 */
-export function listManual({ cwd, query, key, knownBy }, env) {
+/** 读特意记的那本。0.12.0 起合并全局层，并支持按 scope 只看某一层。 */
+export function listManual({ cwd, query, key, knownBy, scope }, env) {
   let rows = loadManual(cwd, env);
+  if (scope === 'global' || scope === 'workspace') rows = rows.filter((r) => r.scope === scope);
   if (knownBy) {
     const who = String(knownBy).trim();
     // 没标 knownBy 的是公共条目；标了的只在对应角色/知情者里才算。

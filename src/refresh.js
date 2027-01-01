@@ -19,6 +19,7 @@ import os from 'node:os';
 // **改 logs.js / segment.js 时把这里和后缀一起 +1。**
 import { listAllSessions, readSessionMessages } from './logs.js?v=3';
 import { segmentSession, isNoiseKw } from './segment.js?v=11';
+import { isEpisodeForgotten } from './tombstone.js?v=1';
 
 function seaRoot(env) {
   return env?.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -183,7 +184,7 @@ export function patchedIndex(cwd, env = process.env) {
     if (o.cat) ep.cat = o.cat;
     ep.refined = true;
   }
-  return rows;
+  return rows.filter((ep) => !isEpisodeForgotten({ ...ep, ws: key }, env));
 }
 
 function rebuild(workspaceKey, sessions, env) {
@@ -197,20 +198,24 @@ function rebuild(workspaceKey, sessions, env) {
     const msgs = readSessionMessages(s);
     if (msgs.length === 0) continue;
     const eps = segmentSession({ sid: s.sid, msgs });
+    let kept = 0;
     for (const ep of eps) {
       const override = pickRefined(refined, ep);
       if (override) {
         if (override.head) ep.head = override.head;
         if (Array.isArray(override.kw)) {
-          const kept = override.kw.filter((k) => !isNoiseKw(k));
-          if (kept.length) ep.kw = kept;
+          const keptKw = override.kw.filter((k) => !isNoiseKw(k));
+          if (keptKw.length) ep.kw = keptKw;
         }
         if (override.cat) ep.cat = override.cat;
         ep.refined = true;
       }
+      // 重建也不能把墓碑下的片段写回来——否则每次索引刷新都会「复活」。
+      if (isEpisodeForgotten({ ...ep, ws: workspaceKey }, env)) continue;
       all.push({ id: nextId++, ...ep });
+      kept += 1;
     }
-    perSession[s.sid] = { messages: msgs.length, episodes: eps.length };
+    perSession[s.sid] = { messages: msgs.length, episodes: kept };
   }
   all.sort((a, b) => a.startTs - b.startTs);
   all.forEach((ep, i) => { ep.id = i + 1; });

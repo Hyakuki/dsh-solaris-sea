@@ -13,16 +13,35 @@ const store = await mod('store.js');
 const prime = await mod('prime.js');
 const lost = await mod('lost.js');
 const rehearse = await mod('rehearse.js');
+const query = await mod('query.js');
+const refresh = await mod('refresh.js');
+const tombstone = await mod('tombstone.js');
+const memo = await mod('memo.js');
 
 function makeTemp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-solaris-sea-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const env = { ...process.env, DSH_SOLARIS_SEA: dir };
+  const env = { ...process.env, DSH_SOLARIS_SEA: dir, DSH_SOLARIS_SESSIONS: path.join(dir, 'sessions') };
   const cwd = path.join(dir, 'workspace');
   const wsKey = store.workspaceKey(cwd);
   const wsDir = path.join(dir, wsKey);
   fs.mkdirSync(wsDir, { recursive: true });
   return { dir, env, cwd, wsKey, wsDir };
+}
+
+function writeSession(env, wsKey, sid, msgs) {
+  const dir = path.join(env.DSH_SOLARIS_SESSIONS, `--${wsKey}--`, sid);
+  fs.mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const rows = msgs.map((m, i) => ({
+    type: m.role === 'user' ? 'user/message' : 'assistant/message',
+    seq: i + 1,
+    time: now - (msgs.length - i) * 1000,
+    data: m.role === 'user'
+      ? { source: { kind: 'user' }, content: m.text }
+      : { message: { content: [{ type: 'text', text: m.text }] } },
+  }));
+  fs.writeFileSync(path.join(dir, 'session.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
 }
 
 function writeIndex(wsDir, rows) {
@@ -130,4 +149,60 @@ test('备份与恢复演练：快照能完整解回并读回原索引', (t) => {
   const check = spawnSync(process.execPath, ['bin/restore-check.mjs'], { cwd: REPO, env, encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr + check.stdout);
   assert.match(check.stdout, /PASS/);
+});
+
+test('遗忘墓碑：召回/取证/回读/主动浮现/重建都跳过，撤销后恢复', (t) => {
+  const { env, cwd, wsKey } = makeTemp(t);
+  writeSession(env, wsKey, 's1', [
+    { role: 'user', text: '今天在江边吃烤红薯，风很大' },
+    { role: 'assistant', text: '烤红薯暖手，下次记得带外套' },
+  ]);
+  refresh.ensureFresh(env, -1);
+
+  const before = query.findEpisodes({ cwd, query: '烤红薯' }, env);
+  assert.ok(before.length > 0, '立碑前应能召回');
+  assert.ok(query.traceSentence({ cwd, query: '烤红薯' }, env).hits.length > 0);
+  assert.ok(prime.buildPrimeText({ cwd, sessionKey: 'before', env, limit: 1, minWeight: -1 }).length > 0);
+
+  const made = tombstone.forget({ target: 'episode', sid: 's1', scope: 'workspace', cwd, reason: '测试', env });
+  assert.equal(made.ok, true);
+  refresh.ensureFresh(env, -1);
+
+  assert.deepEqual(store.loadIndexAt(wsKey, env), [], '重建后的索引不应包含墓碑片段');
+  assert.equal(query.findEpisodes({ cwd, query: '烤红薯' }, env).length, 0);
+  assert.equal(query.traceSentence({ cwd, query: '烤红薯' }, env).hits.length, 0);
+  const read = query.readOriginal({ cwd, sid: 's1', from: 1, to: 2 }, env);
+  assert.equal(read.ok, false);
+  assert.equal(read.forgotten, true);
+  assert.equal(prime.buildPrimeText({ cwd, sessionKey: 'after', env, limit: 1, minWeight: -1 }), '');
+
+  const undo = tombstone.restore({ id: made.row.id, cwd, env });
+  assert.equal(undo.ok, true);
+  refresh.ensureFresh(env, -1);
+  assert.ok(query.findEpisodes({ cwd, query: '烤红薯' }, env).length > 0, '撤销墓碑后片段应回来');
+});
+
+test('全局层：跨工作区可见、本工作区可覆盖；墓碑可只在本工作区或全局生效', (t) => {
+  const { dir, env, cwd } = makeTemp(t);
+  const cwdB = path.join(dir, 'workspace-b');
+  const a = store.rememberKey(cwd, { key: '称呼', text: '他喜欢被叫阿鲸', weight: 3, scope: 'global', at: 1000 }, env);
+  assert.equal(a.scope, 'global');
+  assert.ok(store.loadManual(cwd, env).some((r) => r.key === '称呼' && r.scope === 'global'));
+  assert.ok(store.loadManual(cwdB, env).some((r) => r.key === '称呼' && r.scope === 'global'), '另一个工作区也能看到全局层');
+  assert.match(memo.memoText({ cwd: cwdB, env }), /称呼.*全局/);
+
+  store.rememberKey(cwdB, { key: '称呼', text: '这个工作区里换一种叫法', weight: 3, scope: 'workspace', at: 2000 }, env);
+  assert.equal(store.loadManual(cwdB, env).find((r) => r.key === '称呼').text, '这个工作区里换一种叫法');
+  assert.equal(store.loadManual(cwdB, env).find((r) => r.key === '称呼').scope, 'workspace');
+  assert.equal(store.loadManual(cwd, env).find((r) => r.key === '称呼').text, '他喜欢被叫阿鲸');
+
+  const localTomb = tombstone.forget({ target: 'manual', key: '称呼', scope: 'workspace', cwd: cwdB, env });
+  assert.equal(localTomb.ok, true);
+  assert.equal(store.loadManual(cwdB, env).some((r) => r.key === '称呼'), false);
+  assert.ok(store.loadManual(cwd, env).some((r) => r.key === '称呼'), '只在本工作区生效，不应影响另一个工作区');
+  assert.throws(() => store.rememberKey(cwdB, { key: '称呼', text: '复活', scope: 'workspace' }, env), /遗忘墓碑/);
+
+  tombstone.forget({ target: 'manual', key: '称呼', scope: 'global', cwd, env });
+  assert.equal(store.loadManual(cwd, env).some((r) => r.key === '称呼'), false);
+  assert.equal(store.loadManual(cwdB, env).some((r) => r.key === '称呼'), false);
 });

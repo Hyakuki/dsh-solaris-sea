@@ -24,6 +24,7 @@ import crypto from 'node:crypto';
 // 用进废退：被想起来过的段落，下次更容易再浮上来（见 rehearse.js）。
 // 带 ?v=1 是因为宿主对同一 specifier 有模块缓存，改了依赖要换 URL 才生效。
 import * as rehearse from './rehearse.js?v=3';
+import { isEpisodeForgotten, revision as tombstoneRevision } from './tombstone.js?v=1';
 
 function seaRoot(env) {
   return env?.DSH_SOLARIS_SEA || path.join(os.homedir(), '.dsh', 'solaris-sea');
@@ -133,8 +134,10 @@ export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55,
   else if (!state.snapshots || typeof state.snapshots !== 'object') state.snapshots = {};
 
   // 同一天同一会话复用首次生成的那段：系统提示词前缀稳定，缓存才不会被反复打断。
+  // 墓碑账本一变，快照键跟着变，旧快照里被遗忘的内容不会再被发出来。
+  const tombRev = tombstoneRevision(env);
   const snapKey = sessionKey
-    ? `${crypto.createHash('sha1').update(String(sessionKey)).digest('hex').slice(0, 16)}#${today}`
+    ? `${crypto.createHash('sha1').update(String(sessionKey)).digest('hex').slice(0, 16)}#${today}#${tombRev}`
     : '';
   if (snapKey && typeof state.snapshots[snapKey]?.text === 'string') {
     return state.snapshots[snapKey].text;
@@ -155,7 +158,9 @@ export function buildPrimeText({ env = process.env, limit = 3, minWeight = 0.55,
   // 只在会话自己的工作区里挑；拿不到 cwd（或那个工作区还没建索引）才退回全部。
   const onlyKey = cwd ? String(cwd).replace(/[:]/g, '').replace(/[\\/]/g, '-') : null;
   const now = Date.now()
-  const all = loadAllEpisodes(env, onlyKey).filter((ep) => (onlyKey ? ep.ws === onlyKey : true));
+  const all = loadAllEpisodes(env, onlyKey)
+    .filter((ep) => (onlyKey ? ep.ws === onlyKey : true))
+    .filter((ep) => !isEpisodeForgotten(ep, env));
 
   // 2026-11-18：让「忽然浮起来」沾一点**当前话题**。
   // 注入点拿不到这轮用户说了什么（`text()` 是同步的、在拼 prompt 之前被调用），

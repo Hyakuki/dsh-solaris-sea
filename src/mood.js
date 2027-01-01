@@ -13,6 +13,8 @@
  */
 
 import { listSessions, readSessionMessages } from './logs.js?v=3';
+import { workspaceKey } from './store.js?v=12';
+import { isMessageForgotten } from './tombstone.js?v=1';
 
 const MOODS = ['累', '困', '烦', '难受', '撑不住', '焦虑', '睡不着', '头疼', '压力'];
 const latest = new Map(); // sid → text
@@ -58,10 +60,12 @@ export function conflictText(sid, cwd, { env = process.env, minGapMs = 24 * 60 *
   try { sessions = listSessions(cwd, env); } catch { return ''; }
 
   let found = null;
+  const ws = workspaceKey(cwd);
   for (const s of sessions) {
     let msgs = [];
     try { msgs = readSessionMessages(s); } catch { continue; }
     for (const m of msgs) {
+      if (isMessageForgotten({ sid: s.sid, seq: m.seq, ws }, env)) continue;
       if (m.role !== 'user') continue;
       if (now - m.time < minGapMs) continue; // 隔一天以上才算「旧账」
       if (!m.text.includes(object)) continue;
@@ -103,12 +107,14 @@ export function moodText(sid, cwd, { env = process.env, minGapMs = 3 * 60 * 60 *
   let best = null; // { msg, prev }
   let sessions = [];
   try { sessions = listSessions(cwd, env); } catch { return ''; }
+  const ws = workspaceKey(cwd);
 
   for (const s of sessions) {
     let msgs = [];
     try { msgs = readSessionMessages(s); } catch { continue; }
     for (let i = 0; i < msgs.length; i += 1) {
       const m = msgs[i];
+      if (isMessageForgotten({ sid: s.sid, seq: m.seq, ws }, env)) continue;
       if (m.role !== 'user' || !m.text.includes(word)) continue;
       if (now - m.time < minGapMs) continue; // 太近的不算「上次」
       // 上下文取他在这条之前说的那句——但要跳过「嗯嗯」「好」这种应答，
@@ -117,6 +123,7 @@ export function moodText(sid, cwd, { env = process.env, minGapMs = 3 * 60 * 60 *
       for (let j = i - 1; j >= 0; j -= 1) {
         const cand = msgs[j];
         if (cand.role !== 'user') continue;
+        if (isMessageForgotten({ sid: s.sid, seq: cand.seq, ws }, env)) continue;
         const plain = String(cand.text).replace(/\[表情:[^\]]*\]/g, '').replace(/\s+/g, ' ').trim();
         if (Array.from(plain).length < 6) continue;
         if (/^[\s，。！？、~呀啊哦嗯好行对是在的了]*$/.test(plain)) continue;

@@ -17,9 +17,10 @@
 | `sea_read` | 顺着指针读原话（可用 `seq`、`quote` 定位高亮，并校验原文） |
 | `sea_feedback` | 给一段记忆反馈：`useful` 有用 / `wrong` 记错 / `irrelevant` 不相关；或单独用 `retention` 设置「想留住」：`normal` 不加重（撤回）/ `longer` 想多留一阵 / `longest` 想留很久。只改变时间衰减，不重置年龄、不改反馈、不改变按线索搜索的排序。 |
 | `sea_trace` | 逐字查一句话在不在线上，分清是谁说的 |
-| `sea_remember` | 特意记一条（他说的 / 我看到的 / 我推的 / 外部资料；支持约定、分寸、纪念日、`knownBy`） |
-| `sea_review` | 看待核对、确认、拒绝或显式取代 |
-| `sea_manual` | 翻那本「特意记的」小册子（按线索、key 或标题卡 id 展开正文） |
+| `sea_remember` | 特意记一条（他说的 / 我看到的 / 我推的 / 外部资料；支持约定、分寸、纪念日、`knownBy`、`scope=workspace|global`） |
+| `sea_forget` | 遗忘墓碑：按 `key` 遗忘手记条目，或按 `sid`（可带 `from/to`）遗忘会话片段；`list` / `forget` / `restore`，支持 `scope=workspace|global` |
+| `sea_review` | 看待核对、确认、拒绝或显式取代（支持全局层） |
+| `sea_manual` | 翻那本「特意记的」小册子（按线索、key 或标题卡 id 展开正文；可按 `scope` 只看全局/本工作区） |
 | `sea_prime` | 让几件旧事浮上来 |
 | `sea_arrival` | 取这条线从哪儿开始、上一次停在哪 |
 | `sea_vol` | 翻书架上的卷 |
@@ -142,7 +143,30 @@ node bin/readday.mjs --day 2026-12-27 --cwd "<工作区路径>"
 
 记忆存在本机 `~/.dsh/solaris-sea/`，**不在这个仓库里**。
 
+- 每个工作区：`index.jsonl` / `topics.json` / `manual.jsonl` / `tombstones.jsonl`
+- 全局层：`manual-global.jsonl`（跨工作区共享）和 `tombstones-global.jsonl`（全局遗忘墓碑）；全局层没有目录，所以不会被当成工作区扫描。
+
+## 遗忘墓碑
+
+墓碑不是「只在索引里藏一下」：
+
+- 召回（摘要 / 话题 / 原话兜底）、逐字取证、顺着指针读原话都会跳过；
+- 手记查询、每轮注入、主动浮现（含已缓存的快照）、到达与情绪线索都会跳过；
+- 索引重建时会排除墓碑覆盖的片段，不会在下次刷新时复活。
+
+墓碑是追加式账本，`restore` 可撤销。**插件不会删除 DSH 原始的会话日志，也不会删手记文件里的老行**；它做的是让记忆面不再召回/注入这些内容。`scope=global` 对所有工作区生效，`scope=workspace` 只在当前工作区生效。
+
+## 全局层
+
+`sea_remember` 传 `scope=global` 会写入全局手册，所有工作区都能在 `sea_manual` / 每轮手记里看到（带 `全局` 标记）。同一个 key 在本工作区也有条目时，本工作区覆盖全局；`sea_manual --scope global|workspace` 可以只看某一层。
+
 ## 更新记录
+
+### 0.12.0（2027-01-01）
+
+- **遗忘墓碑**：新增 `sea_forget`（`list / forget / restore`），支持 `target=manual`（按 key）与 `target=episode`（按 `sid`，可带 `from/to`，省略为整段会话），支持 `scope=workspace|global`。墓碑覆盖召回、原话兜底、逐字取证、原话回读、手记查询/注入、主动浮现/缓存快照、到达、情绪线索以及索引重建；原始 DSH 会话日志与手记原文不删。
+- **跨工作区 / 全局层**：`sea_remember` 支持 `scope=global`（写入 `manual-global.jsonl`）；`loadManual` 合并全局层与本工作区，本工作区同 key 覆盖全局；`sea_manual` 可按 `scope` 过滤并标出全局/本工作区；`sea_review` 支持全局层条目。
+- **回归测试**：覆盖墓碑全链路跳过与撤销恢复、全局层跨工作区可见与本工作区覆盖、墓碑仅本工作区/全局生效边界。
 
 ### 0.11.1（2026-12-28）
 

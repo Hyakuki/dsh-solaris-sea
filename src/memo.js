@@ -14,8 +14,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  loadManual, seaRoot, manualStatus, manualLatestRows, manualId, writeFileAtomic,
-} from './store.js?v=11';
+  loadManual, loadGlobalManual, seaRoot, manualStatus, manualLatestRows, manualId, writeFileAtomic,
+} from './store.js?v=12';
+import { isManualForgotten } from './tombstone.js?v=1';
 import { promiseDueInfo, anniversaryInfo, todayKey, daysBetween } from './dates.js';
 
 const HEAD = '【索拉里斯之海 · 我记下的】（不是原话，是当时特意记的）';
@@ -204,7 +205,7 @@ function loadPromiseState(env) {
 export function memoText({ cwd, maxItems = 80, budget = 4900, env = process.env, recentText = '' } = {}) {
   let rows = [];
   try {
-    rows = cwd ? loadManual(cwd, env) : [];
+    rows = loadManual(cwd, env);
   } catch {
     rows = [];
   }
@@ -212,12 +213,18 @@ export function memoText({ cwd, maxItems = 80, budget = 4900, env = process.env,
     const f = fallbackCwd(env);
     if (!f) return '';
     const all = readRows(f);
-    rows = manualLatestRows(all).map((r) => ({
+    const local = manualLatestRows(all).map((r) => ({
       ...r,
       source: r.source || 'unknown',
       id: manualId(r.key),
+      scope: 'workspace',
     }));
+    const merged = new Map(loadGlobalManual(env).map((r) => [r.key, r]));
+    for (const r of local) merged.set(r.key, r);
+    rows = [...merged.values()];
   }
+  // 全局层已经被 loadManual 合并；这里再拦一次，覆盖 fallback 直读文件的情况。
+  rows = rows.filter((r) => !isManualForgotten(r.key, cwd, env));
   if (!rows.length) return '';
 
   // 待核对、已拒绝、已被取代的，都不进每轮（但仍在册子里留痕）。
@@ -288,7 +295,8 @@ export function memoText({ cwd, maxItems = 80, budget = 4900, env = process.env,
     }
     let text = String(r.text ?? '').replace(/\s+/g, ' ').trim();
     if (text.length > 90) text = text.slice(0, 90) + '…';
-    const line = `· 〔约定〕${r.key}：${text}（${info.label}${r.due ? ` · ${r.due}` : ''}）${tagOf(r) ? `　${tagOf(r)}` : ''}`;
+    const scopeTag = r.scope === 'global' ? '　〔全局〕' : '';
+    const line = `· 〔约定〕${r.key}：${text}（${info.label}${r.due ? ` · ${r.due}` : ''}）${tagOf(r) ? `　${tagOf(r)}` : ''}${scopeTag}`;
     if (used + line.length > budget) continue;
     special.push(line);
     used += line.length;
@@ -347,6 +355,7 @@ export function memoText({ cwd, maxItems = 80, budget = 4900, env = process.env,
     if (isCard) {
       const tags = [];
       if (r.pinned) tags.push('钉');
+      if (r.scope === 'global') tags.push('全局');
       if (SOURCE_TAG[r.source]) tags.push(SOURCE_TAG[r.source].replace(/[（）]/g, ''));
       if (Array.isArray(r.knownBy) && r.knownBy.length) tags.push(`知情:${r.knownBy.join('/')}`);
       const hook = plain.length > 24 ? `${plain.slice(0, 24)}…` : plain;
@@ -354,7 +363,7 @@ export function memoText({ cwd, maxItems = 80, budget = 4900, env = process.env,
     } else {
       // 来源标记：只有「他自己说的」不标，别的都说清楚是怎么来的。
       const tag = SOURCE_TAG[r.source];
-      line = `· ${r.key}：${text}${tag ? `　${tag}` : ''}`;
+      line = `· ${r.key}：${text}${tag ? `　${tag}` : ''}${r.scope === 'global' ? '　〔全局〕' : ''}`;
     }
     // 条数和总预算
     if (special.length + lines.length >= maxItems) { cut[layer] += 1; continue; }
